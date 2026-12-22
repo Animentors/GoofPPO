@@ -111,11 +111,11 @@ fn check_gradients_on(gpu: Gpu, config: &ModelConfig, full: bool) {
     // Compare at weights f16 can hold exactly.
     weights.iter_mut().flatten().for_each(|v| *v = f16::from_f32(*v).to_f32());
     let d = data(&mut rng);
-    let sizes = Sizes { samples: 256, batch: ROWS };
+    let sizes = Sizes { samples: 256, batch: ROWS, seats: ROWS };
     let mut learner = Learner::new(gpu, &spec, &OptimConfig::default(), sizes, &weights).unwrap();
     let flat: Vec<f16> = d.obs.iter().flatten().map(|&v| f16::from_f32(v)).collect();
     // Store the samples away from row 0 and in reverse, so indexing is tested too.
-    learner.store_obs(128, &flat);
+    learner.actor.store_obs(128, &flat);
     learner.store_samples(128, &d.ints, &d.floats);
     let index: Vec<u32> = (0..ROWS as u32).rev().map(|i| 128 + i).collect();
     let grads = learner.debug_gradients(&index, &LOSS).unwrap();
@@ -174,11 +174,38 @@ fn gradients_plain() {
     check_gradients(small(Activation::LeakyRelu, Activation::Relu, false));
 }
 
+#[test]
+fn slices_add_up_to_the_minibatch() {
+    const BIG: usize = 12288;
+    let Ok(gpu) = Gpu::open(None) else { return };
+    let spec = NetSpec::new(&small(Activation::Swiglu, Activation::LeakyRelu, true), OBS, ACTIONS).unwrap();
+    let mut learner = Learner::new(gpu, &spec, &OptimConfig::default(), Sizes { samples: 256, batch: BIG, seats: ROWS }, &spec.init(2)).unwrap();
+    let mut rng = fastrand::Rng::with_seed(7);
+    let d = data(&mut rng);
+    let flat: Vec<f16> = d.obs.iter().flatten().map(|&v| f16::from_f32(v)).collect();
+    learner.actor.store_obs(0, &flat);
+    learner.store_samples(0, &d.ints, &d.floats);
+    // Every piece draws other rows, so losing or repeating one shows.
+    let index: Vec<u32> = (0..BIG).map(|i| rng.u32(..(1 + i * ROWS / BIG) as u32)).collect();
+    let whole = learner.debug_gradients(&index, &LOSS).unwrap();
+    let mut sum: Vec<Vec<f32>> = whole.iter().map(|l| vec![0.0; l.len()]).collect();
+    for piece in index.chunks(BIG / 12) {
+        for (s, g) in sum.iter_mut().flatten().zip(learner.debug_gradients(piece, &LOSS).unwrap().iter().flatten()) {
+            *s += g;
+        }
+    }
+    for (l, (a, b)) in whole.iter().zip(&sum).enumerate() {
+        let size = b.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let off = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
+        assert!(size > 0.0 && off < 1e-3 * size, "{}: off by {off} of {size}", spec.layers[l].name);
+    }
+}
+
 fn learner(config: &ModelConfig, optim: &OptimConfig) -> Option<(Learner, Weights)> {
     let spec = NetSpec::new(config, OBS, ACTIONS).unwrap();
     let mut weights = spec.init(3);
     weights[spec.output(Head::Policy)].iter_mut().for_each(|v| *v *= 100.0);
-    let sizes = Sizes { samples: 256, batch: ROWS };
+    let sizes = Sizes { samples: 256, batch: ROWS, seats: ROWS };
     Some((Learner::new(gpu()?, &spec, optim, sizes, &weights).unwrap(), weights))
 }
 
@@ -191,11 +218,11 @@ fn acting_matches_the_cpu() {
         let d = data(&mut rng);
         let flat: Vec<f16> = d.obs.iter().flatten().map(|&v| f16::from_f32(v)).collect();
         let masks: Vec<[u32; 4]> = d.ints.iter().map(|m| [m[1], m[2], m[3], 0]).collect();
-        let table = learner.table(ROWS, None).unwrap();
+        let table = learner.actor.table(ROWS, None).unwrap();
         let mut counts = vec![[0u32; ACTIONS]; ROWS];
         const DRAWS: u32 = 400;
         for draw in 0..DRAWS {
-            let picks = learner.act(&table, 64, Players { obs: &flat, masks: &masks }, None, draw.wrapping_mul(7919)).unwrap().wait().unwrap();
+            let picks = learner.actor.act(&table, 64, Players { obs: &flat, masks: &masks }, None, draw.wrapping_mul(7919)).unwrap().wait().unwrap();
             for (i, pick) in picks.chunks(2).enumerate() {
                 counts[i][pick[0] as usize] += 1;
                 if draw == 0 {
@@ -221,9 +248,15 @@ fn acting_matches_the_cpu() {
             }
         }
         assert!(error < 1.3, "sampling is off by {error} times the expected noise");
-        let values = learner.values(0, 192).unwrap();
+        // Looking at the stored rows again gives the same answers, for the critic too.
+        let (values, logps) = learner.review(64, ROWS, ROWS, &d.ints).unwrap();
         for i in 0..ROWS {
-            assert!((values[64 + i] - cpu.value(&d.obs[i])).abs() < 0.02, "{} vs {}", values[64 + i], cpu.value(&d.obs[i]));
+            let ok = |a: usize| masks[i][a / 32] >> (a % 32) & 1 == 1;
+            let logits = cpu.logits(&d.obs[i]);
+            let sum: f32 = (0..ACTIONS).filter(|&a| ok(a)).map(|a| logits[a].exp()).sum();
+            let (value, logp) = (cpu.value(&d.obs[i]), logits[d.ints[i][0] as usize] - sum.ln());
+            assert!((values[i] - value).abs() < 0.02, "{} vs {value}", values[i]);
+            assert!((logps[i] - logp).abs() < 0.02, "{} vs {logp}", logps[i]);
         }
     }
 }
@@ -239,9 +272,9 @@ fn queued_choices_do_not_mix() {
             (d.obs.iter().flatten().map(|&v| f16::from_f32(v)).collect(), d.ints.iter().map(|m| [m[1], m[2], m[3], 0]).collect())
         })
         .collect();
-    let tables = [(); 4].map(|_| learner.table(ROWS, None).unwrap());
-    let alone: Vec<Vec<u32>> = batches.iter().map(|(o, m)| learner.act(&tables[0], 0, Players { obs: o, masks: m }, None, 5).unwrap().wait().unwrap()).collect();
-    let queued: Vec<_> = batches.iter().enumerate().map(|(i, (o, m))| learner.act(&tables[i], i * 64, Players { obs: o, masks: m }, None, 5).unwrap()).collect();
+    let tables = [(); 4].map(|_| learner.actor.table(ROWS, None).unwrap());
+    let alone: Vec<Vec<u32>> = batches.iter().map(|(o, m)| learner.actor.act(&tables[0], 0, Players { obs: o, masks: m }, None, 5).unwrap().wait().unwrap()).collect();
+    let queued: Vec<_> = batches.iter().enumerate().map(|(i, (o, m))| learner.actor.act(&tables[i], i * 64, Players { obs: o, masks: m }, None, 5).unwrap()).collect();
     for (a, q) in alone.iter().zip(queued) {
         assert_eq!(a, &q.wait().unwrap());
     }
@@ -254,21 +287,21 @@ fn a_crowd_plays_like_its_members() {
     let spec = learner.spec().clone();
     let nets: Vec<Weights> = [11, 12, 13, 14].map(|seed| spec.init(seed).into_iter().map(|w| w.iter().map(|v| v * 3.0).collect()).collect()).into();
     let crowd = WeightSet::policies(&learner.gpu, &spec, &[&nets[0], &own, &nets[2], &nets[3]]);
-    let table = learner.table(ROWS, Some((&crowd, ROWS))).unwrap();
+    let table = learner.actor.table(ROWS, Some((&crowd, ROWS))).unwrap();
     // Swapping a network must reach a pass that was recorded earlier.
     crowd.replace(&learner.gpu, 1, &nets[1]);
     let d = data(&mut fastrand::Rng::with_seed(4));
     let obs: Vec<f16> = d.obs.iter().flatten().map(|&v| f16::from_f32(v)).collect();
     let masks: Vec<[u32; 4]> = d.ints.iter().map(|m| [m[1], m[2], m[3], 0]).collect();
     let all = Players { obs: &obs, masks: &masks };
-    let picks = learner.act(&table, 0, all, Some(all), 5).unwrap().wait().unwrap();
+    let picks = learner.actor.act(&table, 0, all, Some(all), 5).unwrap().wait().unwrap();
     assert_eq!(picks.len(), 2 * (Table::others_at(ROWS) + ROWS));
-    // The critic judged the same positions along the way.
-    learner.act(&table, ROWS, all, Some(all), 6).unwrap().wait().unwrap();
-    let played = learner.values(2 * ROWS, 2 * ROWS).unwrap();
-    let later = learner.values(0, 2 * ROWS).unwrap();
-    for (row, (x, y)) in played.iter().zip(&later).enumerate() {
-        assert!((x - y).abs() < 0.01, "row {row}: {x} while playing, {y} afterwards");
+    // What the learning players saw was kept, at the row it was asked for.
+    learner.actor.act(&table, ROWS, all, Some(all), 6).unwrap().wait().unwrap();
+    let (values, _) = learner.review(0, ROWS, 2 * ROWS, &d.ints).unwrap();
+    let cpu = CpuNet { spec: spec.clone(), weights: own.clone() };
+    for (row, v) in values.iter().enumerate() {
+        assert!((v - cpu.value(&d.obs[row % ROWS])).abs() < 0.02, "row {row}: {v}");
     }
     for (i, pick) in picks[2 * Table::others_at(ROWS)..].chunks(2).enumerate() {
         let cpu = CpuNet { spec: spec.clone(), weights: nets[i / 16].clone() };
@@ -287,7 +320,7 @@ fn optimizers_do_what_they_say() {
     let Some((mut learner, before)) = learner(&small(Activation::Swiglu, Activation::LeakyRelu, true), &cfg) else { return };
     let d = data(&mut fastrand::Rng::with_seed(8));
     let flat: Vec<f16> = d.obs.iter().flatten().map(|&v| f16::from_f32(v)).collect();
-    learner.store_obs(0, &flat);
+    learner.actor.store_obs(0, &flat);
     learner.store_samples(0, &d.ints, &d.floats);
     let index: Vec<u32> = (0..ROWS as u32).collect();
     learner.train(&index, ROWS, ROWS, &LOSS).unwrap();
@@ -333,13 +366,55 @@ fn learning_reduces_the_critic_error() {
         *f = [-4.0, 0.0, (o[1] * 2.0 + o[2]).sin(), 1.0];
     }
     let flat: Vec<f16> = d.obs.iter().flatten().map(|&v| f16::from_f32(v)).collect();
-    learner.store_obs(0, &flat);
+    learner.actor.store_obs(0, &flat);
     learner.store_samples(0, &d.ints, &d.floats);
     let index: Vec<u32> = (0..300).flat_map(|_| 0..ROWS as u32).collect();
     let first = learner.train(&index[..ROWS], ROWS, ROWS, &LOSS).unwrap();
     learner.train(&index, ROWS, ROWS, &LOSS).unwrap();
     let last = learner.train(&index[..ROWS], ROWS, ROWS, &LOSS).unwrap();
     assert!(last.value_error < 0.02 * first.value_error, "{first:?} -> {last:?}");
+}
+
+/// Games go on while the network learns. They must not disturb it, and should follow it.
+#[test]
+fn playing_and_learning_do_not_mix() {
+    let Some((mut learner, before)) = learner(&small(Activation::Swiglu, Activation::LeakyRelu, true), &OptimConfig::default()) else { return };
+    let d = data(&mut fastrand::Rng::with_seed(9));
+    let obs: Vec<f16> = d.obs.iter().flatten().map(|&v| f16::from_f32(v)).collect();
+    let masks: Vec<[u32; 4]> = d.ints.iter().map(|m| [m[1], m[2], m[3], 0]).collect();
+    let players = Players { obs: &obs, masks: &masks };
+    let start = learner.optimizer_state().unwrap();
+    // Setting up a table clears the first rows of the store.
+    let table = learner.actor.table(ROWS, None).unwrap();
+    learner.actor.store_obs(0, &obs);
+    learner.store_samples(0, &d.ints, &d.floats);
+    let index: Vec<u32> = (0..20).flat_map(|_| 0..ROWS as u32).collect();
+    let act = |actor: &goofppo_gpu::Actor| actor.act(&table, 128, players, None, 5).unwrap().wait().unwrap();
+    let first = act(&learner.actor);
+
+    learner.train(&index, ROWS, ROWS, &LOSS).unwrap();
+    let alone = learner.weights().unwrap();
+    assert_ne!(alone, before);
+    learner.load_weights(&before).unwrap();
+    learner.load_optimizer_state(&start).unwrap();
+
+    let actor = learner.actor.clone();
+    learner.gpu.share(Some(64));
+    std::thread::scope(|s| {
+        s.spawn(|| (0..50).for_each(|_| assert_eq!(act(&actor).len(), first.len())));
+        learner.train(&index, ROWS, ROWS, &LOSS).unwrap();
+    });
+    learner.gpu.share(None);
+    for (x, y) in alone.iter().flatten().zip(learner.weights().unwrap().iter().flatten()) {
+        assert!((x - y).abs() < 1e-5, "{x} alone, {y} with games going on");
+    }
+    let last = act(&actor);
+    assert_ne!(last, first);
+    learner.publish();
+    assert_eq!(act(&actor), last);
+    // On its own, learning leaves the player alone until it is told otherwise.
+    learner.train(&index, ROWS, ROWS, &LOSS).unwrap();
+    assert_eq!(act(&actor), last);
 }
 
 #[test]
@@ -351,7 +426,7 @@ fn state_survives_a_round_trip() {
     let flat: Vec<f16> = d.obs.iter().flatten().map(|&v| f16::from_f32(v)).collect();
     let index: Vec<u32> = (0..ROWS as u32).collect();
     for l in [&a, &b] {
-        l.store_obs(0, &flat);
+        l.actor.store_obs(0, &flat);
         l.store_samples(0, &d.ints, &d.floats);
     }
     for _ in 0..3 {
@@ -371,10 +446,10 @@ fn moved_rows_keep_their_contents() {
     let Some((learner, _)) = learner(&small(Activation::Swiglu, Activation::LeakyRelu, true), &OptimConfig::default()) else { return };
     let d = data(&mut fastrand::Rng::with_seed(4));
     let flat: Vec<f16> = d.obs.iter().flatten().map(|&v| f16::from_f32(v)).collect();
-    learner.store_obs(0, &flat);
+    learner.actor.store_obs(0, &flat);
     learner.store_samples(0, &d.ints, &d.floats);
     learner.move_rows(&[[3, 200], [10, 201]]);
-    let v = learner.values(0, 256).unwrap();
+    let (v, _) = learner.review(0, ROWS, 256, &d.ints).unwrap();
     assert_eq!((v[3], v[10]), (v[200], v[201]));
     assert_ne!(v[3], v[10]);
 }

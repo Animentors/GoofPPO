@@ -72,7 +72,7 @@ fn duel(learner: &Learner, pair: &WeightSet, bot: &Bot, team: usize, goals: u32,
             }
         });
         seed = seed.wrapping_add(0x9E37_79B9);
-        let picks = learner.act_as(pair, Players { obs: &obs, masks: &masks }, seed, greedy)?.wait()?;
+        let picks = learner.actor.act_as(pair, Players { obs: &obs, masks: &masks }, seed, greedy)?.wait()?;
         let results: Vec<Vec<bool>> = envs
             .par_iter_mut()
             .enumerate()
@@ -135,7 +135,7 @@ pub fn eval(dirs: &[PathBuf], team: usize, goals: u32, greedy: bool) -> Result<(
         );
     }
     let rows = MATCHES * team;
-    let sizes = Sizes { samples: rows, batch: 2 * rows };
+    let sizes = Sizes { samples: rows, batch: 2 * rows, seats: 2 * rows };
     let learner = Learner::new(Gpu::open(None)?, &first.spec, &OptimConfig::default(), sizes, &first.weights)?;
     // Half a goal each way keeps a clean sweep from meaning an infinite rating.
     let mut scores = vec![vec![0.5f32; bots.len()]; bots.len()];

@@ -22,6 +22,7 @@ The settings you are most likely to touch:
 | `ppo.players` | `2048` | More is faster and smoother, and uses more memory |
 | `ppo.horizon` | `64` | Decisions per player between updates |
 | `ppo.epochs` | `2` | Passes over the data |
+| `ppo.play_ahead` | `true` | Play the next games while learning from the last ones. Much faster |
 | `ppo.learning_rate` | `3e-4` | |
 | `ppo.gamma` | `0.993` | How far ahead the bot looks: about 10 seconds |
 | `ppo.entropy` | `0.01` | Higher keeps the bot more random, and exploring |

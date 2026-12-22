@@ -1,6 +1,9 @@
 //! The live terminal view, and the plain text one for logs and pipes.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use ratatui::{
@@ -13,10 +16,13 @@ use ratatui::{
     widgets::{Axis, Block, BorderType, Chart, Dataset, GraphType, Padding, Paragraph},
 };
 
-use crate::{metrics::Row, trainer::Trainer};
+use goofppo_game::Schedule;
+
+use crate::{config::Config, metrics::Row, trainer::Trainer};
 
 const ACCENT: Color = Color::Cyan;
 const KEEP: usize = 2000;
+const SAVE_KEY_REST: Duration = Duration::from_secs(3);
 
 pub enum Command {
     Save,
@@ -37,6 +43,8 @@ pub struct Live {
     /// Which graph the second panel shows.
     graph: usize,
     paused: bool,
+    /// When the save key was last seen down.
+    save_key: Option<Instant>,
 }
 
 /// 1234567 -> "1.23M"
@@ -68,7 +76,7 @@ impl Dashboard {
             return Ok(Self::Plain { last: std::time::Instant::now() - Duration::from_secs(60) });
         }
         let terminal = ratatui::try_init()?;
-        Ok(Self::Live(Box::new(Live { terminal, title, notes: notes.into(), history: Vec::new(), graph: 0, paused: false })))
+        Ok(Self::Live(Box::new(Live { terminal, title, notes: notes.into(), history: Vec::new(), graph: 0, paused: false, save_key: None })))
     }
 
     pub fn note(&mut self, text: String) {
@@ -120,6 +128,7 @@ impl Dashboard {
     pub fn commands(&mut self, trainer: &Trainer) -> Result<Vec<Command>> {
         let Self::Live(l) = self else { return Ok(Vec::new()) };
         let mut out = Vec::new();
+        let mut save = false;
         while event::poll(Duration::from_millis(if l.paused { 200 } else { 0 }))? {
             let Event::Key(key) = event::read()? else { continue };
             if key.kind != KeyEventKind::Press {
@@ -128,7 +137,12 @@ impl Dashboard {
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => out.push(Command::Quit),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => out.push(Command::Quit),
-                KeyCode::Char('s') => out.push(Command::Save),
+                // Holding the key down repeats it, and must not save over and over.
+                KeyCode::Char('s') => {
+                    if l.save_key.replace(Instant::now()).is_none_or(|t| t.elapsed() > SAVE_KEY_REST) {
+                        save = true;
+                    }
+                }
                 KeyCode::Char('p') | KeyCode::Char(' ') => {
                     l.paused = !l.paused;
                     out.push(Command::Pause);
@@ -143,6 +157,9 @@ impl Dashboard {
             if !out.is_empty() {
                 break;
             }
+        }
+        if save {
+            out.insert(0, Command::Save);
         }
         Ok(out)
     }
@@ -160,14 +177,17 @@ fn panel(title: &str) -> Block<'_> {
 
 impl Live {
     fn draw(&mut self, trainer: &Trainer) -> Result<()> {
-        let Self { terminal, title, notes, history, graph, paused } = self;
-        let names: Vec<&str> = history[history.len() - 1].1.iter().map(|(n, _)| *n).collect();
+        let Self { terminal, title, notes, history, graph, paused, .. } = self;
+        let mut names: Vec<&str> = history[history.len() - 1].1.iter().map(|(n, _)| *n).collect();
+        // The header has the speed already, so begin with something else.
+        let begin = names.iter().position(|n| *n == "game/goals_per_minute").unwrap_or(0);
+        names.rotate_left(begin);
         *graph %= names.len();
         terminal.draw(|f| {
             let [head, top, middle, bottom, keys] =
                 Layout::vertical([Constraint::Length(3), Constraint::Length(12), Constraint::Min(6), Constraint::Length(5), Constraint::Length(1)]).areas(f.area());
             header(f, head, trainer, title, &history[history.len() - 1].1, *paused);
-            tables(f, top, &history[history.len() - 1].1);
+            tables(f, top, &history[history.len() - 1].1, &trainer.cfg);
             let [a, b] = Layout::horizontal([Constraint::Percentage(50); 2]).areas(middle);
             let first = if names.contains(&"league/rating_1v1") { "league/rating_1v1" } else { "game/reward_per_step" };
             plot(f, a, history, first);
@@ -200,10 +220,24 @@ fn header(f: &mut Frame, area: Rect, trainer: &Trainer, title: &str, row: &Row, 
     f.render_widget(Paragraph::new(Line::from(spans)).block(panel("GoofPPO")), area);
 }
 
+/// Numbers the tables leave out, because another one already says the same or they are plain
+/// settings. The graphs and the logs have all of them.
+fn hidden(name: &str, cfg: &Config) -> bool {
+    match name {
+        // In the header.
+        "speed/steps_per_second" => true,
+        // `kl` and `value_explained` cover these.
+        "learn/clipped" | "learn/value_error" | "learn/return_scale" => true,
+        "learn/learning_rate" => cfg.ppo.target_kl <= 0.0 && matches!(cfg.ppo.learning_rate, Schedule::Fixed(_)),
+        "learn/entropy_weight" => matches!(cfg.ppo.entropy, Schedule::Fixed(_)),
+        _ => false,
+    }
+}
+
 /// One panel per metric group, `speed` last.
-fn tables(f: &mut Frame, area: Rect, row: &Row) {
+fn tables(f: &mut Frame, area: Rect, row: &Row, cfg: &Config) {
     let mut groups: Vec<(&str, Vec<(&str, f64)>)> = Vec::new();
-    for (name, value) in row {
+    for (name, value) in row.iter().filter(|(n, _)| !hidden(n, cfg)) {
         let (group, name) = name.split_once('/').unwrap_or(("", name));
         match groups.iter_mut().find(|(g, _)| *g == group) {
             Some((_, rows)) => rows.push((name, *value)),
@@ -231,7 +265,7 @@ fn tables(f: &mut Frame, area: Rect, row: &Row) {
             let lines: Vec<Line> = part
                 .iter()
                 .map(|(name, value)| {
-                    let name = name.replace('_', " ");
+                    let name = if (*group, *name) == ("game", "speed") { "car speed".into() } else { name.replace('_', " ") };
                     let value = if value.is_nan() { "-".into() } else { short(*value) };
                     let gap = width.saturating_sub(name.len() + value.len()).max(1);
                     Line::from(vec![Span::from(name).dim(), " ".repeat(gap).into(), Span::from(value).bold()])
@@ -273,6 +307,32 @@ fn plot(f: &mut Frame, area: Rect, history: &[(f64, Row)], name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tables_do_not_repeat_themselves() {
+        let row: Row = vec![
+            ("speed/steps_per_second", 200e3),
+            ("speed/play_ms", 300.0),
+            ("game/goals_per_minute", 0.5),
+            ("game/speed", 900.0),
+            ("learn/kl", 0.004),
+            ("learn/clipped", 0.02),
+            ("learn/learning_rate", 3e-4),
+        ];
+        let draw = |cfg: &Config| {
+            let mut screen = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 8)).unwrap();
+            screen.draw(|f| tables(f, f.area(), &row, cfg)).unwrap();
+            screen.backend().to_string()
+        };
+        let mut cfg = Config::default();
+        let text = draw(&cfg);
+        for (word, shown) in [("steps per second", false), ("clipped", false), ("learning rate", false), ("play ms", true), ("car speed", true), ("kl", true)] {
+            assert_eq!(text.contains(word), shown, "{word}\n{text}");
+        }
+        // A learning rate that moves is worth watching.
+        cfg.ppo.target_kl = 0.01;
+        assert!(draw(&cfg).contains("learning rate"));
+    }
 
     #[test]
     fn numbers_read_well() {

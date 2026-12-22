@@ -5,11 +5,19 @@
 1. **Play.** The players are split in four shifts. While the GPU picks actions for one, the CPU
    steps the physics of the others, so neither waits for long. This repeats `horizon` times. The GPU
    work of a decision is recorded once and replayed, which saves the CPU from describing it again
-   every time, and the physics threads stay awake for the whole phase. The critic scores each
-   position in the same pass.
-2. **Judge.** The CPU turns those scores into advantages (GAE). A game that ran out of time counts the
-   critic's estimate of what would have followed. A goal does not.
+   every time, and the physics threads stay awake for the whole phase.
+2. **Judge.** The critic scores every position, and the CPU turns those scores into advantages (GAE). A
+   game that ran out of time counts the critic's estimate of what would have followed. A goal does not.
 3. **Learn.** PPO goes over the data `epochs` times in shuffled minibatches.
+
+With `ppo.play_ahead`, the next games are played while the bot learns from the last ones, so the CPU
+and the GPU both stay busy. That makes the games slightly older than usual when their turn comes, but
+never by more than one update, since playing and learning wait for each other every time. Two things
+keep the learning as good as without it:
+
+- The players get the latest network after every optimizer step, not just after every update.
+- Before learning from a game, the network looks at it again. PPO then starts from what the bot would
+  do and expect now, and moves count less if the bot has moved away from them.
 
 Observations are written to GPU memory once, while playing, and stay there. Learning only sends row
 numbers.
@@ -34,6 +42,13 @@ with numerical ones computed on the CPU.
 On GPUs with cooperative matrices (NVIDIA RTX, among others) the multiplies use half precision.
 The weights and optimizer state stay in full precision, and gradients are scaled so small ones
 survive.
+
+A minibatch goes through the network in slices of up to 8192 rows, because less data at once fits
+the GPU's cache better. The gradients of the slices are added up before the optimizer takes its one
+step, so what is learned stays the same.
+
+For every matrix shape, the first update times a few ways to multiply it and keeps the fastest.
+`goofppo bench` lists the picks.
 
 ## The network
 

@@ -211,6 +211,8 @@ fn train_loop(trainer: &mut Trainer, screen: &mut Dashboard, max_steps: f64) -> 
             match key {
                 Key::Quit => return Ok(()),
                 Key::Pause => paused = !paused,
+                // Nothing new since the last save: leave the older checkpoints alone.
+                Key::Save if trainer.unsaved() == 0 => {}
                 Key::Save => {
                     trainer.save()?;
                     screen.note(format!("Saved at {} steps", short(trainer.state.step as f64)));

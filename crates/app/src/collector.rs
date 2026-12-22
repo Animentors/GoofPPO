@@ -4,21 +4,24 @@
 //! the others, so neither waits for long. The physics threads stay awake for the whole rollout:
 //! letting them sleep between two decisions and waking them again costs more than it saves.
 
-use std::sync::{
-    Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
 };
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use fastrand::Rng;
 use goofppo_game::{Env, ObsLayout, Team, env::{End, GameStats}, reward::Weights as RewardWeights};
-use goofppo_gpu::{Learner, Players, Table, WeightSet};
+use goofppo_gpu::{Actor, Players, Table, WeightSet};
 use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 use thread_priority::ThreadPriority;
 
-use crate::config::Config;
+use crate::{config::Config, update::ALIGN};
 
 /// Rows are handed to the GPU in blocks of this size, which keeps every offset aligned.
 const BLOCK: usize = 8;
@@ -224,12 +227,16 @@ pub struct LeagueGoal {
 }
 
 pub struct Rollout {
-    /// Indexed by row of the GPU's sample store: `decision * players + player`.
+    /// Where it starts in the GPU's sample store. All other rows count from here.
+    pub base: usize,
+    pub players: usize,
+    /// Indexed by row: `decision * players + player`.
     pub moves: Vec<Move>,
+    /// Rows used in the store: moves, final observations, then timeouts.
+    pub stored: usize,
     pub goals: Vec<LeagueGoal>,
     pub stats: GameStats,
-    /// Rows used in the sample store: moves, final observations, then timeouts.
-    pub stored: usize,
+    pub seconds: f64,
 }
 
 pub struct Collector {
@@ -292,15 +299,16 @@ impl Shift {
         }
     }
 
-    /// Play one decision per entry of `desk`, which holds a place for every learner's move.
-    fn play(&mut self, learner: &Learner, jobs: &Sender<Job>, h: usize, desk: Vec<&mut [Move]>) -> Result<Ends> {
+    /// Play one decision per entry of `desk`, which holds a place for every learner's move. What
+    /// they see goes into the sample store from row `first` on, in between that of the other shifts.
+    fn play(&mut self, actor: &Actor, jobs: &Sender<Job>, first: usize, desk: Vec<&mut [Move]>) -> Result<Ends> {
         let mut out = Ends::default();
         let rows = self.learners.masks.len();
         let table = self.table.take().context("the table is set up before playing")?;
         let (report, reports) = unbounded();
         for (t, moves) in desk.into_iter().enumerate() {
             let others = (!self.others.masks.is_empty()).then(|| self.others.players());
-            let picks = learner.act(&table, (SHIFTS * t + h) * rows, self.learners.players(), others, self.seed.u32(..))?.wait()?;
+            let picks = actor.act(&table, first + SHIFTS * t * rows, self.learners.players(), others, self.seed.u32(..))?.wait()?;
             for ((m, p), mask) in moves.iter_mut().zip(picks.chunks_exact(2)).zip(&self.learners.masks) {
                 (m.ints, m.logp) = ([p[0], mask[0], mask[1], mask[2]], f32::from_bits(p[1]));
             }
@@ -352,7 +360,7 @@ impl Collector {
 
     /// Rows the sample store needs: every move, one final look per player, and timeouts.
     pub fn rows(&self) -> usize {
-        self.players * (self.horizon + 2)
+        (self.players * (self.horizon + 2)).next_multiple_of(ALIGN)
     }
     pub fn opponent_rows(&self) -> usize {
         self.shifts.iter().map(|s| s.others.masks.len()).sum::<usize>()
@@ -360,18 +368,24 @@ impl Collector {
     pub fn matches(&self) -> usize {
         self.shifts.iter().flat_map(|s| &s.groups).map(|g| g.env.ends.len()).sum()
     }
+    /// Most players the GPU has to decide for at once.
+    pub fn seats(&self) -> usize {
+        self.shifts.iter().map(|s| s.others.masks.len()).max().unwrap_or(0).max(self.shift_rows())
+    }
     /// Learning players per shift.
     pub fn shift_rows(&self) -> usize {
         self.shifts[0].learners.masks.len()
     }
 
-    /// Play `horizon` decisions. `crowd` holds one policy per opponent slot.
-    pub fn collect(&mut self, learner: &Learner, crowd: &WeightSet, weights: &RewardWeights) -> Result<Rollout> {
+    /// Play `horizon` decisions. `crowd` holds one policy per opponent slot. What the players see
+    /// goes into the sample store from row `base` on.
+    pub fn collect(&mut self, actor: &Actor, crowd: &WeightSet, weights: &RewardWeights, base: usize) -> Result<Rollout> {
+        let begin = Instant::now();
         let (players, horizon, width) = (self.players, self.horizon, self.layout.padded());
         let shift_rows = self.shift_rows();
         for shift in self.shifts.iter_mut().filter(|s| s.table.is_none()) {
             let others = shift.others.masks.len();
-            shift.table = Some(learner.table(shift_rows, (others > 0).then_some((crowd, others)))?);
+            shift.table = Some(actor.table(shift_rows, (others > 0).then_some((crowd, others)))?);
         }
         let blank = Move { ints: [0; 4], logp: 0.0, reward: 0.0, fate: Fate::Playing };
         let mut moves = vec![blank; players * horizon];
@@ -391,7 +405,7 @@ impl Collector {
                 .enumerate()
                 .map(|(h, (shift, desk))| {
                     let jobs = jobs.clone();
-                    s.spawn(move || shift.play(learner, &jobs, h, desk))
+                    s.spawn(move || shift.play(actor, &jobs, base + h * shift_rows, desk))
                 })
                 .collect();
             // The physics threads stop when the last shift lets go of the queue.
@@ -417,18 +431,18 @@ impl Collector {
         }
         // What everyone sees after the last move, so the critic can finish the story.
         for (h, shift) in self.shifts.iter().enumerate() {
-            learner.store_obs(horizon * players + h * shift_rows, &shift.learners.obs);
+            actor.store_obs(base + horizon * players + h * shift_rows, &shift.learners.obs);
         }
         let cuts = cut.len() / width;
         if cuts > 0 {
             cut.resize(cuts.next_multiple_of(BLOCK) * width, f16::ZERO);
-            learner.store_obs(first_cut, &cut[..cut.len().min(players * width)]);
+            actor.store_obs(base + first_cut, &cut[..cut.len().min(players * width)]);
         }
         let mut stats = GameStats::default();
         for g in self.shifts.iter_mut().flat_map(|h| &mut h.groups) {
             stats.add(&std::mem::take(&mut g.env.stats));
         }
-        Ok(Rollout { moves, goals, stats, stored: first_cut + cuts })
+        Ok(Rollout { base, players, moves, stored: first_cut + cuts, goals, stats, seconds: begin.elapsed().as_secs_f64() })
     }
 }
 

@@ -8,6 +8,10 @@ use crate::{
     kernels as k,
 };
 
+/// Weight gradients are worked out in this many parts at once, each from its share of the rows.
+/// Few weights and many rows would otherwise leave most of the GPU without work.
+const PARTS: usize = 4;
+
 /// Working-precision weights for the layers a pass needs, for one or more networks at once.
 /// Cloning copies the reference, not the weights.
 #[derive(Clone)]
@@ -27,6 +31,16 @@ impl WeightSet {
         let set = Self { layers: spec.layers.iter().map(|l| (l.head != Head::Critic).then(|| gpu.halves(count * l.len()))).collect(), count };
         networks.iter().enumerate().for_each(|(i, w)| set.replace(gpu, i, w));
         set
+    }
+    /// Room for a copy of one network.
+    pub(crate) fn blank(gpu: &Gpu, spec: &NetSpec) -> Self {
+        Self::whole(spec.layers.iter().map(|l| gpu.halves(l.len())).collect())
+    }
+    pub(crate) fn copy_from(&self, gpu: &Gpu, other: &WeightSet) {
+        for (to, from) in self.layers.iter().flatten().zip(other.layers.iter().flatten()) {
+            let (count, dim) = gpu.per_item(to.len / LANES);
+            unsafe { k::copy::launch_unchecked(&gpu.client, count, dim, LANES, from.arg(), to.arg(), gpu.half) };
+        }
     }
     /// Swap out one of the networks.
     pub fn replace(&self, gpu: &Gpu, at: usize, weights: &Weights) {
@@ -58,6 +72,8 @@ pub struct Net {
     /// `dL/dy` along the current branch, and where each branch meets the shared layers.
     dy: Buf,
     joint: [Buf; 2],
+    /// One layer's weight gradients, before the parts are added up.
+    parts: Buf,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -97,6 +113,7 @@ impl Net {
             dz: gpu.halves(rows * widest_z),
             dy: gpu.halves(rows * widest_y),
             joint: [gpu.halves(rows * widest_y), gpu.halves(rows * widest_y)],
+            parts: gpu.floats(PARTS * spec.layers.iter().map(|l| l.len()).max().unwrap()),
         }
     }
 
@@ -133,8 +150,9 @@ impl Net {
         Ok(())
     }
 
-    /// Weight gradients of both branches, summed over the batch, into `grads[layer]`.
-    pub fn backward(&self, gpu: &Gpu, weights: &WeightSet, rows: usize, grads: &[Buf]) -> Result<()> {
+    /// Weight gradients of both branches, summed over the rows, into `grads[layer]`. With `keep`
+    /// they are added to what is there.
+    pub fn backward(&self, gpu: &Gpu, weights: &WeightSet, rows: usize, grads: &[Buf], keep: bool) -> Result<()> {
         let trunk = self.trunk_end();
         for (b, head) in [Head::Policy, Head::Critic].into_iter().enumerate() {
             let mut at = Some(self.spec.output(head));
@@ -149,7 +167,8 @@ impl Net {
                     }
                 };
                 let into = if l.prev == Some(trunk) { &self.joint[b] } else { &self.dy };
-                self.through_weights(gpu, weights, i, dz, rows, grads, Some(into))?;
+                self.weight_gradient(gpu, i, dz, rows, &grads[i], keep)?;
+                self.through_weights(gpu, weights, i, dz, rows, into)?;
                 at = l.prev;
             }
         }
@@ -161,7 +180,10 @@ impl Net {
                 self.through_activation(gpu, i, &self.dy, None, rows);
             }
             at = self.spec.layers[i].prev;
-            self.through_weights(gpu, weights, i, &self.dz, rows, grads, at.map(|_| &self.dy))?;
+            self.weight_gradient(gpu, i, &self.dz, rows, &grads[i], keep)?;
+            if at.is_some() {
+                self.through_weights(gpu, weights, i, &self.dz, rows, &self.dy)?;
+            }
         }
         Ok(())
     }
@@ -192,15 +214,21 @@ impl Net {
         };
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn through_weights(&self, gpu: &Gpu, weights: &WeightSet, i: usize, dz: &Buf, rows: usize, grads: &[Buf], into: Option<&Buf>) -> Result<()> {
+    fn weight_gradient(&self, gpu: &Gpu, i: usize, dz: &Buf, rows: usize, grad: &Buf, keep: bool) -> Result<()> {
         let l = &self.spec.layers[i];
         let x = l.prev.map_or(&self.input, |p| &self.y[p]);
-        gpu.matmul(1, Mat::new(x, rows, l.inputs).t(), Mat::new(dz, rows, l.cols()), &grads[i])?;
-        if let Some(into) = into {
-            let into = into.slice(0, rows * l.inputs);
-            gpu.matmul(1, Mat::new(dz, rows, l.cols()), Mat::new(weights.get(i), l.inputs, l.cols()).t(), &into)?;
-        }
+        let each = rows / PARTS;
+        let parts = self.parts.slice(0, PARTS * l.len());
+        gpu.matmul(PARTS, Mat::new(x, each, l.inputs).t(), Mat::new(dz, each, l.cols()), &parts)?;
+        let (count, dim) = gpu.per_item(l.len() / LANES);
+        unsafe { k::add_parts::launch_unchecked(&gpu.client, count, dim, LANES, parts.arg(), grad.arg(), PARTS as u32, keep) };
         Ok(())
+    }
+
+    /// Turns a layer's `dL/dz` into `dL/dy` of the layer before it.
+    fn through_weights(&self, gpu: &Gpu, weights: &WeightSet, i: usize, dz: &Buf, rows: usize, into: &Buf) -> Result<()> {
+        let l = &self.spec.layers[i];
+        let into = into.slice(0, rows * l.inputs);
+        gpu.matmul(1, Mat::new(dz, rows, l.cols()), Mat::new(weights.get(i), l.inputs, l.cols()).t(), &into)
     }
 }

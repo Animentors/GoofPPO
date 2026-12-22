@@ -52,7 +52,7 @@ impl Default for RunConfig {
             gpu: None,
             threads: 0,
             meshes: "collision_meshes".into(),
-            save_every: 50e6,
+            save_every: 10e6,
             keep: 10,
             max_steps: 0.0,
         }
@@ -103,6 +103,8 @@ pub struct PpoConfig {
     pub clip: f32,
     pub entropy: Schedule,
     pub value: f32,
+    /// Play the next games while learning from the last ones.
+    pub play_ahead: bool,
     /// Steer the learning rate so each update changes the policy by about this much KL. 0 = off.
     pub target_kl: f32,
 }
@@ -120,6 +122,7 @@ impl Default for PpoConfig {
             clip: 0.2,
             entropy: 0.01.into(),
             value: 0.5,
+            play_ahead: true,
             target_kl: 0.0,
         }
     }

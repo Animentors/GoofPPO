@@ -267,12 +267,43 @@ pub fn sample(logits: &[f32], mask: &[u32], out: &mut [u32], turn: &[u32], rows:
     }
 }
 
-/// Copy the predicted return of each row to `out`, starting at `turn[1]`.
+/// Copy the predicted return of each row to `out`, from row `first` on.
 #[cube(launch_unchecked)]
-pub fn read_value(raw: &[f32], out: &mut [f32], turn: &[u32], rows: u32, #[comptime] cols: u32) {
+pub fn read_value(raw: &[f32], out: &mut [f32], first: u32, rows: u32, #[comptime] cols: u32) {
     let row = plane_row();
     if row < rows as usize && UNIT_POS_PLANE == 0 {
-        out[turn[1] as usize + row] = raw[row * comptime!(cols as usize)];
+        out[first as usize + row] = raw[row * comptime!(cols as usize)];
+    }
+}
+
+/// Log-probability of the stored action in each row, from row `first` of the store on.
+#[cube(launch_unchecked)]
+pub fn read_logp(logits: &[f32], ints: &[u32], out: &mut [f32], first: u32, rows: u32, #[comptime] actions: u32, #[comptime] cols: u32) {
+    let row = plane_row();
+    if row < rows as usize {
+        let at = first as usize + row;
+        let sample = at * 4;
+        let base = row * comptime!(cols as usize);
+        let trips = plane_trips(actions);
+        let mut top = f32::new(MASKED);
+        for t in 0..trips {
+            let i = t * PLANE_DIM + UNIT_POS_PLANE;
+            if i < actions && allowed(ints, sample + 1, i) {
+                top = max(top, logits[base + i as usize]);
+            }
+        }
+        let top = plane_max(top);
+        let mut sum = 0.0f32;
+        for t in 0..trips {
+            let i = t * PLANE_DIM + UNIT_POS_PLANE;
+            if i < actions && allowed(ints, sample + 1, i) {
+                sum += (logits[base + i as usize] - top).exp();
+            }
+        }
+        let log_sum = plane_sum(sum).ln() + top;
+        if UNIT_POS_PLANE == 0 {
+            out[at] = logits[base + ints[sample] as usize] - log_sum;
+        }
     }
 }
 
@@ -461,6 +492,31 @@ pub fn sum_stats(stats: &[f32], out: &mut [f32], rows: u32, slot: u32) {
             total += shared[u as usize * STATS + UNIT_POS as usize];
         }
         out[slot as usize * STATS + UNIT_POS as usize] = total;
+    }
+}
+
+#[cube(launch_unchecked)]
+pub fn copy<H: Float, N: Size>(from: &[Vector<H, N>], to: &mut [Vector<H, N>], #[define(H)] _h: ElemType) {
+    if ABSOLUTE_POS < to.len() {
+        to[ABSOLUTE_POS] = from[ABSOLUTE_POS];
+    }
+}
+
+/// Sum the `count` matrices that lie one after the other in `parts`, on top of what `out` holds
+/// if `keep` is set.
+#[cube(launch_unchecked)]
+pub fn add_parts<N: Size>(parts: &[Vector<f32, N>], out: &mut [Vector<f32, N>], #[comptime] count: u32, #[comptime] keep: bool) {
+    let lines = out.len();
+    if ABSOLUTE_POS < lines {
+        let mut total = parts[ABSOLUTE_POS];
+        #[unroll]
+        for i in 1..count {
+            total += parts[i as usize * lines + ABSOLUTE_POS];
+        }
+        if keep {
+            total += out[ABSOLUTE_POS];
+        }
+        out[ABSOLUTE_POS] = total;
     }
 }
 

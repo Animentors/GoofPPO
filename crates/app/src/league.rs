@@ -54,6 +54,25 @@ impl League {
         Ok(())
     }
 
+    /// Make sure every version has its file in `dir`: a checkpoint of another run brings its old
+    /// versions from `source`. Those that no longer exist are dropped. Returns how many were.
+    pub fn gather(&mut self, source: &Path, dir: &Path) -> Result<usize> {
+        let before = self.versions.len();
+        let mut kept = Vec::new();
+        for v in self.versions.drain(..) {
+            let (there, here) = (file(source, v.step), file(dir, v.step));
+            if !here.is_file() && there.is_file() {
+                std::fs::create_dir_all(dir)?;
+                std::fs::copy(there, &here)?;
+            }
+            if here.is_file() {
+                kept.push(v);
+            }
+        }
+        self.versions = kept;
+        Ok(before - self.versions.len())
+    }
+
     /// The version whose neighbours are closest together. The first and last always stay.
     fn most_redundant(&self) -> usize {
         let s = |i: usize| self.versions[i].step;
@@ -127,6 +146,20 @@ mod tests {
         }
         assert!((late - 191.0).abs() < 20.0, "{late}");
         assert!((l.versions[0].score - 0.75).abs() < 0.2);
+    }
+
+    #[test]
+    fn versions_follow_a_checkpoint_to_another_run() {
+        let root = std::env::temp_dir().join(format!("goofppo-league-{}", std::process::id()));
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(file(&old, 1), "one").unwrap();
+        let version = |step| Version { step, rating: [0.0; 3], score: 0.5, goals: 0 };
+        let mut league = League { versions: vec![version(1), version(2)], rating: [0.0; 3] };
+        assert_eq!(league.gather(&old, &new).unwrap(), 1);
+        assert_eq!(league.versions.iter().map(|v| v.step).collect::<Vec<_>>(), [1]);
+        assert_eq!(std::fs::read_to_string(file(&new, 1)).unwrap(), "one");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

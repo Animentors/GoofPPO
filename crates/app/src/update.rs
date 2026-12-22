@@ -62,6 +62,12 @@ pub fn advantages(moves: &[Move], values: &[f32], players: usize, gamma: f32, la
     out
 }
 
+/// How much a move counts, given its log-probability when it was played and now. Moves the bot
+/// would hardly make any more say little about what it does now.
+pub fn relevance(then: f32, now: f32) -> f32 {
+    (now - then).exp().min(2.0)
+}
+
 pub fn normalize(x: &mut [f32]) {
     let n = x.len().max(1) as f64;
     let mean = x.iter().map(|v| *v as f64).sum::<f64>() / n;
@@ -124,10 +130,10 @@ impl Replay {
 }
 
 /// Shuffle `rows` once per epoch and cut them into minibatches, adding replayed moves to each.
-pub fn schedule(rows: &mut [u32], ppo: &PpoConfig, replay: Option<(&Replay, usize)>, rng: &mut Rng) -> Vec<u32> {
+pub fn schedule(mut rows: Vec<u32>, ppo: &PpoConfig, replay: Option<(&Replay, usize)>, rng: &mut Rng) -> Vec<u32> {
     let mut out = Vec::new();
     for _ in 0..ppo.epochs {
-        rng.shuffle(rows);
+        rng.shuffle(&mut rows);
         for chunk in rows.chunks_exact(ppo.minibatch) {
             out.extend_from_slice(chunk);
             if let Some((replay, n)) = replay {
@@ -174,6 +180,13 @@ mod tests {
         assert_eq!(got, [(2, 4.0), (4, 8.0)]);
         assert_eq!(imitation_candidates(&moves, &[5.0; 8], 2, 0.5, 10), [(4, 8.0)]);
         assert_eq!(imitation_candidates(&moves, &[0.0; 8], 2, 0.5, 1), [(4, 8.0)]);
+    }
+
+    #[test]
+    fn relevance_follows_the_change() {
+        assert_eq!(relevance(-1.5, -1.5), 1.0);
+        assert!((relevance(-1.0, -1.0 + 0.5f32.ln()) - 0.5).abs() < 1e-6);
+        assert_eq!(relevance(-9.0, -1.0), 2.0);
     }
 
     #[test]

@@ -13,7 +13,7 @@ seed = 1
 # gpu = 0                    # which discrete GPU, if there are several
 threads = 0                  # physics threads; 0 = one per logical core
 meshes = "collision_meshes"  # folder that contains `soccar` (see the README)
-save_every = 50e6            # steps between checkpoints
+save_every = 10e6            # steps between checkpoints
 keep = 10                    # newest checkpoints to keep, older ones are deleted; 0 = all
 max_steps = 0.0              # stop here; 0 = never
 
@@ -75,6 +75,7 @@ lambda = 0.95                # GAE
 clip = 0.2
 entropy = 0.01               # (S)
 value = 0.5                  # weight of the critic's loss
+play_ahead = true            # play the next games while learning from the last ones; much faster
 target_kl = 0.0              # steer the learning rate toward this much KL per update; 0 = off
 
 [optimizer]

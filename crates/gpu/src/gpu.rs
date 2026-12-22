@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     sync::Mutex,
     time::{Duration, Instant},
@@ -11,18 +11,33 @@ use cubecl::{
 };
 use cubecl_environment::stream::StreamId;
 use cubek_matmul::{
-    definition::{MatmulElems, MatmulGlobalElems},
+    definition::{MatmulElems, MatmulGlobalElems, MatmulProblem},
     launch::launch_ref,
-    multi_level,
+    multi_level::{
+        self, PartitionSize, StageSize, TileSize,
+        components::{stage::PartitionBuffering, tile::TileMatmulKind},
+        definition::{BatchMatmulBlueprint, TilingScheme},
+    },
+    routine::BlueprintStrategy,
     strategy::Strategy,
 };
-use cubek_std::InputBinding;
+use cubek_std::{
+    InputBinding, MatrixLayout,
+    cube_count::{GlobalOrder, HypercubeBlueprint},
+};
 use half::f16;
 
 /// Lanes per vector in elementwise kernels.
 pub const LANES: usize = 4;
 /// Threads per workgroup.
 const GROUP: u32 = 256;
+
+/// While the GPU is shared, multiplications to hand over between two decisions of the games, times
+/// the number of decisions. Smaller pieces make the games wait less, which counts when they decide
+/// often, but leave the GPU idle for a moment more often.
+const PIECES: usize = 256_000_000_000;
+/// Pieces waiting behind the current one.
+const AHEAD: usize = 2;
 
 /// A block of GPU memory. Cloning copies the reference, not the data.
 #[derive(Clone)]
@@ -88,6 +103,16 @@ pub struct Gpu {
     pub plane: usize,
     name: String,
     picks: Mutex<HashMap<Key, (&'static str, Strategy)>>,
+    pace: Mutex<Option<Pace>>,
+}
+
+/// Work handed to the GPU while others are waiting for it too.
+struct Pace {
+    /// Multiplications per piece.
+    piece: usize,
+    /// Multiplications since the last piece.
+    work: usize,
+    pieces: VecDeque<SyncFuture>,
 }
 
 impl fmt::Debug for Gpu {
@@ -116,7 +141,7 @@ impl Gpu {
         let hw = &props.hardware;
         let plane = hw.plane_size_max as usize;
         let name = format!("{} ({}, SIMD {plane})", client.name(), if half == f32::elem_type_native() { "f32" } else { "f16 tensor cores" });
-        Ok(Self { client, half, plane, name, picks: Mutex::default() })
+        Ok(Self { client, half, plane, name, picks: Mutex::default(), pace: Mutex::default() })
     }
 
     pub fn name(&self) -> &str {
@@ -185,6 +210,38 @@ impl Gpu {
         future::block_on(self.client.sync()).map_err(|e| anyhow!("GPU error: {e:?}"))
     }
 
+    /// Hand over matrix multiplies in small pieces from now on, or stop doing so. The GPU works in
+    /// the order it is asked, so a long queue would keep the games waiting for their moves.
+    /// `decisions` is how often the games will ask meanwhile.
+    pub fn share(&self, decisions: Option<usize>) {
+        *self.pace.lock().unwrap() = decisions.map(|n| Pace { piece: PIECES / n.max(1), work: 0, pieces: VecDeque::new() });
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        self.pace.lock().unwrap().is_some()
+    }
+
+    fn keep_pace(&self, work: usize) -> Result<()> {
+        let mut pace = self.pace.lock().unwrap();
+        let Some(pace) = pace.as_mut() else { return Ok(()) };
+        pace.work += work;
+        if pace.work < pace.piece {
+            return Ok(());
+        }
+        pace.work = 0;
+        let mut done: SyncFuture = Box::pin(self.client.sync());
+        // Asking once marks this place in the queue.
+        if done.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending() {
+            pace.pieces.push_back(done);
+        }
+        if pace.pieces.len() > AHEAD
+            && let Some(first) = pace.pieces.pop_front()
+        {
+            future::block_on(first).map_err(|e| anyhow!("GPU error: {e:?}"))?;
+        }
+        Ok(())
+    }
+
     /// Workgroups for a kernel that gives each row its own SIMD group.
     pub(crate) fn per_row(&self, rows: usize) -> (CubeCount, CubeDim) {
         let planes = GROUP as usize / self.plane;
@@ -205,11 +262,14 @@ impl Gpu {
         let key = [batch, m, k, n, lhs.transposed as usize, rhs.transposed as usize, out.elem.size()];
         let mut picks = self.picks.lock().unwrap();
         if let Some((_, s)) = picks.get(&key) {
-            return self.launch(s, batch, lhs, rhs, (m, n), out);
+            self.launch(s, batch, lhs, rhs, (m, n), out)?;
+            drop(picks);
+            return self.keep_pace(batch * m * n * k);
         }
         let run = |strategy: &Strategy| self.launch(strategy, batch, lhs, rhs, (m, n), out);
         let mut works: Vec<_> = candidates(self.is_half())
             .into_iter()
+            .chain(self.wide_candidates(batch, lhs, rhs, (m, n, k), out))
             .filter(|(_, strategy)| run(strategy).is_ok() && self.sync().is_ok())
             .map(|(name, strategy)| (Duration::MAX, name, strategy))
             .collect();
@@ -233,6 +293,46 @@ impl Gpu {
         picks.insert(key, (name, strategy));
         // `out` holds the right answer already.
         Ok(())
+    }
+
+    /// The library works on blocks of 32x32 results, chosen by rule of thumb. Larger ones read
+    /// each input less often, which often makes gradients and square matrices a quarter faster.
+    fn wide_candidates(&self, batch: usize, lhs: Mat, rhs: Mat, (m, n, k): (usize, usize, usize), out: &Buf) -> Vec<(&'static str, Strategy)> {
+        use multi_level::Strategy as S;
+        const TILE: u32 = 16;
+        if !self.is_half() {
+            return Vec::new();
+        }
+        let layout = |mat: Mat| if mat.transposed { MatrixLayout::ColMajor } else { MatrixLayout::RowMajor };
+        let elems = MatmulGlobalElems { lhs: lhs.buf.elem, rhs: rhs.buf.elem, out: out.elem };
+        let batches = || [batch].into();
+        let size = cubecl::ir::AddressType::U32;
+        let problem = MatmulProblem::from_parameters(m, n, k, batches(), batches(), layout(lhs), layout(rhs), MatrixLayout::RowMajor, None, None, elems, size);
+        // Tiles per SIMD group, and SIMD groups per block, along the rows and columns.
+        let blueprint = |tiles: (u32, u32), groups: (u32, u32)| {
+            let (high, wide) = (TILE * tiles.0 * groups.0, TILE * tiles.1 * groups.1);
+            if !m.is_multiple_of(high as usize) || !n.is_multiple_of(wide as usize) {
+                return None;
+            }
+            let scheme = TilingScheme::builder()
+                .with_tile_size(TileSize::new(TILE, TILE, TILE))
+                .with_partition_size(PartitionSize::new(tiles.0, tiles.1, 2))
+                .with_stage_size(StageSize::new(groups.0, groups.1, 1))
+                .build()
+                .ok()?;
+            let builder = BatchMatmulBlueprint::builder(TileMatmulKind::Cmma, scheme, self.plane as u32, &problem)
+                .partition_buffering(PartitionBuffering::Double)
+                .stage_buffering(2)
+                .hypercube_blueprint(HypercubeBlueprint::builder().global_order(GlobalOrder::SwizzleRow(4)).build());
+            Some(BlueprintStrategy::Forced(builder.build()))
+        };
+        [
+            blueprint((2, 2), (2, 2)).map(|b| ("hybrid 64x64", S::DoubleHybridCmma(b).into())),
+            blueprint((2, 4), (4, 1)).map(|b| ("hybrid 128x64", S::DoubleHybridCmma(b).into())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     fn launch(&self, strategy: &Strategy, batch: usize, lhs: Mat, rhs: Mat, (m, n): (usize, usize), out: &Buf) -> Result<()> {
@@ -274,7 +374,6 @@ fn candidates(tensor_cores: bool) -> Vec<(&'static str, Strategy)> {
             ("double hybrid", S::DoubleHybridCmma(Default::default()).into()),
             ("double cyclic", S::DoubleCyclicCmma(Default::default()).into()),
             ("double tilewise", S::DoubleTilewiseCmma(Default::default()).into()),
-            ("ordered double", S::OrderedDoubleCmma(Default::default()).into()),
             ("simple cyclic", S::SimpleCyclicCmma(Default::default()).into()),
             ("simple tilewise", S::SimpleTilewiseCmma(Default::default()).into()),
         ]
@@ -283,6 +382,7 @@ fn candidates(tensor_cores: bool) -> Vec<(&'static str, Strategy)> {
     }
 }
 
+type SyncFuture = std::pin::Pin<Box<dyn Future<Output = Result<(), cubecl::server::ServerError>> + Send>>;
 type ReadFuture<'a> = std::pin::Pin<Box<dyn Future<Output = Result<Vec<Bytes>, cubecl::server::ServerError>> + Send + 'a>>;
 
 /// A read in flight. The GPU keeps working while this waits.

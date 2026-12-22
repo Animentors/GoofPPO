@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use anyhow::{Result, ensure};
-use cubecl::{client::Graph, prelude::*};
+use cubecl::prelude::*;
 use goofppo_model::{Head, NetSpec, Weights};
-use half::f16;
 
 use crate::{
-    gpu::{Buf, Gpu, LANES, Pending},
+    actor::Actor,
+    gpu::{Buf, Gpu, LANES},
     kernels::{self as k, LossScalarsLaunch, STATS},
     net::{Net, Pass, WeightSet},
     optim::{OptimConfig, OptimState, Optimizer},
@@ -13,6 +15,16 @@ use crate::{
 /// Keeps small per-sample gradients inside the range of `f16`.
 const GRAD_SCALE: f32 = 16.0;
 
+/// Most rows to push through the network at once while learning. What a layer reads and writes
+/// then mostly fits in the cache of the GPU, which is much faster than its main memory.
+const SLICE: usize = 8192;
+
+/// How many equal slices to work through a minibatch in.
+fn slices(rows: usize) -> usize {
+    let least = rows.div_ceil(SLICE);
+    (least..least * 2).find(|n| rows.is_multiple_of(n * 64)).unwrap_or(1)
+}
+
 /// How much memory to set aside.
 #[derive(Clone, Copy, Debug)]
 pub struct Sizes {
@@ -20,6 +32,8 @@ pub struct Sizes {
     pub samples: usize,
     /// Rows per minibatch, self-imitation rows included.
     pub batch: usize,
+    /// Most players that decide together.
+    pub seats: usize,
 }
 
 /// Loss weights for one update.
@@ -45,39 +59,11 @@ pub struct TrainStats {
     pub grad_norm: f32,
 }
 
-/// What some players see, and the actions they may take.
-#[derive(Clone, Copy)]
-pub struct Players<'a> {
-    pub obs: &'a [f16],
-    pub masks: &'a [[u32; 4]],
-}
-
-/// GPU memory for some players.
-struct Seats {
-    obs: Buf,
-    masks: Buf,
-    rows: usize,
-}
-
-/// Players that always decide together. See [`Learner::table`].
-pub struct Table {
-    mine: Seats,
-    others: Option<(WeightSet, Seats)>,
-    /// The seed, and the row to store observations at.
-    turn: Buf,
-    picks: Buf,
-    graph: Option<Graph>,
-}
-
-impl Table {
-    /// Where the choices of the others start, for `rows` learning players.
-    pub fn others_at(rows: usize) -> usize {
-        rows.next_multiple_of(32)
-    }
-}
-
 pub struct Learner {
-    pub gpu: Gpu,
+    pub gpu: Arc<Gpu>,
+    /// Plays the games. It changes with [`Learner::publish`], and while the GPU is shared after
+    /// every step.
+    pub actor: Arc<Actor>,
     net: Net,
     optim: Optimizer,
     live: WeightSet,
@@ -86,8 +72,6 @@ pub struct Learner {
     obs: Buf,
     ints: Buf,
     floats: Buf,
-    /// The critic's prediction for each stored row.
-    values: Buf,
     row_stats: Buf,
     ema: Option<Vec<Buf>>,
 }
@@ -97,14 +81,19 @@ impl Learner {
         ensure!(sizes.batch.is_multiple_of(64), "the minibatch size must be a multiple of 64");
         let optim = Optimizer::new(&gpu, spec, optim, weights)?;
         let rows = sizes.batch;
+        let gpu = Arc::new(gpu);
+        let live = optim.weight_set();
+        let obs = gpu.halves(sizes.samples * spec.obs);
+        let actor = Arc::new(Actor::new(gpu.clone(), spec, sizes.seats, obs.clone()));
+        actor.follow(&live);
         Ok(Self {
             net: Net::new(&gpu, spec, rows),
-            live: optim.weight_set(),
+            live,
             grads: optim.grads(),
-            obs: gpu.halves(sizes.samples * spec.obs),
+            obs,
+            actor,
             ints: gpu.words(sizes.samples * 4),
             floats: gpu.floats(sizes.samples * 4),
-            values: gpu.floats(sizes.samples),
             row_stats: gpu.floats(rows * STATS),
             ema: None,
             optim,
@@ -113,167 +102,46 @@ impl Learner {
         })
     }
 
+    /// Play with the current network from now on.
+    pub fn publish(&self) {
+        self.actor.follow(&self.live);
+    }
+
     pub fn spec(&self) -> &NetSpec {
         &self.net.spec
-    }
-
-    fn put_obs(&self, buf: &Buf, row: usize, obs: &[f16]) {
-        let part = buf.slice(row * self.net.spec.obs, obs.len());
-        if self.gpu.is_half() {
-            self.gpu.write(&part, obs);
-        } else {
-            let wide: Vec<f32> = obs.iter().map(|v| v.to_f32()).collect();
-            self.gpu.write(&part, &wide);
-        }
-    }
-
-    /// Set up a table for `rows` learning players, and for `others` players that belong to old
-    /// versions. Its kernels are recorded once and replayed for every decision, since launching
-    /// them one by one takes the CPU longer than running them takes the GPU.
-    pub fn table(&self, rows: usize, others: Option<(&WeightSet, usize)>) -> Result<Table> {
-        let gpu = &self.gpu;
-        ensure!(rows <= self.sizes.batch, "{rows} players is more than the {}-row minibatch", self.sizes.batch);
-        let seats = |rows: usize| Seats { obs: gpu.halves(rows * self.net.spec.obs), masks: gpu.words(rows * 4), rows };
-        let table = Table {
-            mine: seats(rows),
-            others: others.map(|(who, rows)| (who.clone(), seats(rows))),
-            turn: gpu.words(64),
-            picks: gpu.words(2 * (Table::others_at(rows) + others.map_or(0, |o| o.1))),
-            graph: None,
-        };
-        for s in [Some(&table.mine), table.others.as_ref().map(|o| &o.1)].into_iter().flatten() {
-            gpu.zero(&s.obs);
-            gpu.zero(&s.masks);
-        }
-        gpu.zero(&table.turn);
-        // The first pass picks the fastest kernels, the second settles the memory.
-        self.launch_table(&table)?;
-        gpu.sync()?;
-        let graph = gpu.record(|| self.launch_table(&table))?;
-        Ok(Table { graph: Some(graph), ..table })
-    }
-
-    fn launch_table(&self, t: &Table) -> Result<()> {
-        let gpu = &self.gpu;
-        let lines = self.net.spec.obs / LANES;
-        let (count, dim) = gpu.per_item(t.mine.rows * lines);
-        unsafe { k::store_obs::launch_unchecked(&gpu.client, count, dim, LANES, t.mine.obs.arg(), self.obs.arg(), t.turn.arg(), lines as u32, gpu.half) };
-        self.net.forward(gpu, &self.live, &t.mine.obs, t.mine.rows, Pass::Both)?;
-        self.keep_values(&t.turn, t.mine.rows);
-        self.sample(&t.mine, &t.turn, false, &t.picks.slice(0, t.mine.rows * 2));
-        if let Some((who, seats)) = &t.others {
-            self.choose(who, seats, &t.turn, false, &t.picks.slice(Table::others_at(t.mine.rows) * 2, seats.rows * 2))?;
-        }
-        Ok(())
-    }
-
-    /// Store observations at `row`, then choose an action for each with the current policy, and
-    /// one for each of `others`. The critic judges the stored observations at the same time.
-    ///
-    /// Gives pairs of action and log-probability bits. Those of `others` start at
-    /// [`Table::others_at`].
-    pub fn act(&self, table: &Table, row: usize, mine: Players, others: Option<Players>, seed: u32) -> Result<Pending<'_, u32>> {
-        self.fill(&table.mine, mine);
-        if let (Some((_, seats)), Some(others)) = (&table.others, others) {
-            self.fill(seats, others);
-        }
-        self.gpu.write(&table.turn.slice(0, 2), &[seed, row as u32]);
-        self.gpu.replay(table.graph.as_ref().expect("tables are recorded when they are made"))?;
-        Ok(self.gpu.read(&table.picks))
-    }
-
-    /// Choose actions for the networks in `who` only, each playing an equal share.
-    pub fn act_as(&self, who: &WeightSet, players: Players, seed: u32, greedy: bool) -> Result<Pending<'_, u32>> {
-        let gpu = &self.gpu;
-        let rows = players.masks.len();
-        let seats = Seats { obs: gpu.halves(rows * self.net.spec.obs), masks: gpu.words(rows * 4), rows };
-        self.fill(&seats, players);
-        let turn = gpu.words(1);
-        gpu.write(&turn, &[seed]);
-        let out = gpu.words(rows * 2);
-        self.choose(who, &seats, &turn, greedy, &out)?;
-        Ok(gpu.read(&out))
-    }
-
-    fn fill(&self, seats: &Seats, players: Players) {
-        assert_eq!(players.masks.len(), seats.rows);
-        if self.gpu.is_half() {
-            self.gpu.write(&seats.obs, players.obs);
-        } else {
-            self.gpu.write(&seats.obs, &players.obs.iter().map(|v| v.to_f32()).collect::<Vec<_>>());
-        }
-        self.gpu.write(&seats.masks, bytemuck::cast_slice::<_, u32>(players.masks));
-    }
-
-    fn choose(&self, who: &WeightSet, seats: &Seats, turn: &Buf, greedy: bool, out: &Buf) -> Result<()> {
-        ensure!(seats.rows <= self.sizes.batch, "{} players is more than the {}-row minibatch", seats.rows, self.sizes.batch);
-        self.net.forward(&self.gpu, who, &seats.obs, seats.rows, Pass::Policy)?;
-        self.sample(seats, turn, greedy, out);
-        Ok(())
-    }
-
-    /// Writes one pair per row of the last forward pass to `out`. `turn` starts with the seed.
-    fn sample(&self, seats: &Seats, turn: &Buf, greedy: bool, out: &Buf) {
-        let gpu = &self.gpu;
-        let spec = &self.net.spec;
-        let rows = seats.rows;
-        let logits = self.net.output(Head::Policy, rows);
-        let (count, dim) = gpu.per_row(rows);
-        unsafe {
-            k::sample::launch_unchecked(
-                &gpu.client,
-                count,
-                dim,
-                logits.arg(),
-                seats.masks.arg(),
-                out.arg(),
-                turn.arg(),
-                rows as u32,
-                spec.actions as u32,
-                spec.layers[spec.output(Head::Policy)].units as u32,
-                greedy,
-            )
-        };
-    }
-
-    /// Keep the critic's side of the last forward pass, from row `turn[1]` on.
-    fn keep_values(&self, turn: &Buf, rows: usize) {
-        let gpu = &self.gpu;
-        let spec = &self.net.spec;
-        let (count, dim) = gpu.per_row(rows);
-        let cols = spec.layers[spec.output(Head::Critic)].units as u32;
-        let raw = self.net.output(Head::Critic, rows);
-        unsafe { k::read_value::launch_unchecked(&gpu.client, count, dim, raw.arg(), self.values.arg(), turn.arg(), rows as u32, cols) };
-    }
-
-    /// Store observations without acting, for the critic to look at later.
-    pub fn store_obs(&self, row: usize, obs: &[f16]) {
-        self.put_obs(&self.obs, row, obs);
-    }
-
-    /// The critic's prediction for stored rows `0..rows`, in normalized return units. The first
-    /// `judged` have one from [`Learner::act`], as long as the network has not changed since.
-    pub fn values(&self, judged: usize, rows: usize) -> Result<Vec<f32>> {
-        let gpu = &self.gpu;
-        let mut start = judged;
-        while start < rows {
-            // Always a full batch, so only one matrix shape has to be tuned.
-            let n = self.sizes.batch;
-            let first = start.min(self.sizes.samples - n);
-            let input = self.obs.slice(first * self.net.spec.obs, n * self.net.spec.obs);
-            self.net.forward(gpu, &self.live, &input, n, Pass::Critic)?;
-            let turn = gpu.words(2);
-            gpu.write(&turn, &[0u32, first as u32]);
-            self.keep_values(&turn, n);
-            start = first + n;
-        }
-        gpu.read(&self.values.slice(0, rows)).wait()
     }
 
     /// Store `[action, mask, mask, mask]` and `[log-prob, advantage, return, weight]` from `row` on.
     pub fn store_samples(&self, row: usize, ints: &[[u32; 4]], floats: &[[f32; 4]]) {
         self.gpu.write(&self.ints.slice(row * 4, ints.len() * 4), bytemuck::cast_slice::<_, u32>(ints));
         self.gpu.write(&self.floats.slice(row * 4, floats.len() * 4), bytemuck::cast_slice::<_, f32>(floats));
+    }
+
+    /// What the current network makes of the stored rows from `base` on: the critic's prediction
+    /// for all `rows` of them, and the log-probability of the action taken in the first `moves`.
+    pub fn review(&self, base: usize, moves: usize, rows: usize, ints: &[[u32; 4]]) -> Result<(Vec<f32>, Vec<f32>)> {
+        let gpu = &self.gpu;
+        let spec = &self.net.spec;
+        gpu.write(&self.ints.slice(base * 4, ints.len() * 4), bytemuck::cast_slice::<_, u32>(ints));
+        let n = SLICE.min(self.sizes.batch).min(self.sizes.samples);
+        let (values, logps) = (gpu.floats(self.sizes.samples), gpu.floats(self.sizes.samples));
+        for start in (0..rows).step_by(n) {
+            let first = (base + start).min(self.sizes.samples - n);
+            self.net.forward(gpu, &self.live, &self.obs.slice(first * spec.obs, n * spec.obs), n, Pass::Both)?;
+            let (count, dim) = gpu.per_row(n);
+            let cols = |h| spec.layers[spec.output(h)].units as u32;
+            let known = (base + moves).saturating_sub(first).min(n);
+            unsafe {
+                k::read_value::launch_unchecked(
+                    &gpu.client, count.clone(), dim, self.net.output(Head::Critic, n).arg(), values.arg(), first as u32, n as u32, cols(Head::Critic),
+                );
+                k::read_logp::launch_unchecked(
+                    &gpu.client, count, dim, self.net.output(Head::Policy, n).arg(), self.ints.arg(), logps.arg(), first as u32, known as u32,
+                    spec.actions as u32, cols(Head::Policy),
+                )
+            };
+        }
+        Ok((gpu.read(&values.slice(base, rows)).wait()?, gpu.read(&logps.slice(base, moves)).wait()?))
     }
 
     /// Copy stored rows, given as `[from, to]` pairs. Used to keep good samples for replay.
@@ -291,6 +159,20 @@ impl Learner {
     }
 
     fn minibatch(&mut self, index: &Buf, loss: &LossConfig, average: f32, slot: u32, stats: &Buf) -> Result<()> {
+        // Slices only change how much is in memory at once. Their gradients add up to those of
+        // the whole minibatch, and there is one optimizer step for all of them.
+        let rows = index.len / slices(index.len);
+        for start in (0..index.len).step_by(rows) {
+            self.add_gradients(&index.slice(start, rows), loss, start)?;
+        }
+        let gpu = &self.gpu;
+        let (one, dim) = (CubeCount::Static(1, 1, 1), CubeDim::new_1d(256));
+        unsafe { k::sum_stats::launch_unchecked(&gpu.client, one, dim, self.row_stats.arg(), stats.arg(), index.len as u32, slot) };
+        self.optim.step(gpu, loss.learning_rate, average)
+    }
+
+    /// Gradients of the rows in `index`, which are `start` rows into their minibatch.
+    fn add_gradients(&self, index: &Buf, loss: &LossConfig, start: usize) -> Result<()> {
         let gpu = &self.gpu;
         let spec = &self.net.spec;
         let rows = index.len;
@@ -315,18 +197,16 @@ impl Learner {
                 self.floats.arg(),
                 self.net.d_logits.arg(),
                 self.net.d_value.arg(),
-                self.row_stats.arg(),
+                self.row_stats.slice(start * STATS, rows * STATS).arg(),
                 rows as u32,
                 scalars,
                 spec.actions as u32,
                 cols(Head::Policy),
                 cols(Head::Critic),
                 gpu.half,
-            );
-            k::sum_stats::launch_unchecked(&gpu.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(256), self.row_stats.arg(), stats.arg(), rows as u32, slot);
-        }
-        self.net.backward(gpu, &self.live, rows, &self.grads)?;
-        self.optim.step(gpu, loss.learning_rate, average)
+            )
+        };
+        self.net.backward(gpu, &self.live, rows, &self.grads, start > 0)
     }
 
     /// One gradient step per entry of `index` split into chunks of `batch` rows.
@@ -343,6 +223,10 @@ impl Learner {
         let average = 1.0 / (ppo_rows as f32 * GRAD_SCALE);
         for i in 0..steps {
             self.minibatch(&all.slice(i * batch, batch), loss, average, i as u32, &stats)?;
+            // Whoever is playing meanwhile should do it with the latest network.
+            if self.gpu.is_shared() {
+                self.publish();
+            }
         }
         let norm = self.gpu.read::<f32>(&self.optim.norm_log).wait()?[0];
         let rows = self.gpu.read::<f32>(&stats).wait()?;

@@ -1,4 +1,4 @@
-//! The training loop: play, judge, learn, repeat.
+//! The training loop: play, learn, repeat. The next games can be played while learning.
 
 use std::{collections::VecDeque, path::Path, time::Instant};
 
@@ -25,6 +25,10 @@ pub struct Trainer {
     pub run: RunDir,
     learner: Learner,
     collector: Collector,
+    /// Games played during the last update, to learn from in the next one.
+    ahead: Option<Rollout>,
+    /// Minibatch size the GPU kernels were last timed for.
+    tuned: usize,
     /// The networks of the old versions, and the step each was saved at.
     crowd: WeightSet,
     opponents: Vec<Option<u64>>,
@@ -41,7 +45,6 @@ pub struct Trainer {
 #[derive(Clone, Copy, Debug, Default)]
 struct Timing {
     play: f64,
-    judge: f64,
     learn: f64,
 }
 
@@ -66,10 +69,13 @@ impl Trainer {
             collector.players * collector.horizon >= ppo_rows,
             "ppo.players x ppo.horizon must fill at least one minibatch"
         );
-        let replay = Replay::new(collector.rows(), &cfg.sil);
+        // One part of the sample store is learned from while the other fills up.
+        let store = collector.rows() * if cfg.ppo.play_ahead { 2 } else { 1 };
+        let replay = Replay::new(store, &cfg.sil);
         let sizes = Sizes {
-            samples: (collector.rows() + if cfg.sil.enabled { cfg.sil.replay } else { 0 }).max(ppo_rows * 2),
-            batch: (ppo_rows + sil_rows(&cfg)).max(collector.shift_rows()).next_multiple_of(ALIGN),
+            samples: (store + if cfg.sil.enabled { cfg.sil.replay } else { 0 }).max(ppo_rows * 2),
+            batch: ppo_rows + sil_rows(&cfg),
+            seats: collector.seats(),
         };
         let mut learner = Learner::new(gpu, &spec, &cfg.optimizer, sizes, &weights)?;
         if let Some(l) = &loaded {
@@ -81,6 +87,13 @@ impl Trainer {
         if write {
             for change in run.record_config(&cfg, state.step)? {
                 say(format!("Changed {change}"));
+            }
+            // A checkpoint lies in `runs/<name>/checkpoints/<step>`, its league in `runs/<name>/league`.
+            if let Some(source) = resume.and_then(|dir| dir.ancestors().nth(2)) {
+                let lost = state.league.gather(&source.join("league"), &run.league())?;
+                if lost > 0 {
+                    say(format!("{lost} old versions are gone from the league: their files no longer exist"));
+                }
             }
             if cfg.league.enabled && state.league.versions.is_empty() {
                 state.league.add(&cfg.league, &run.league(), state.step, &spec, &weights)?;
@@ -99,6 +112,8 @@ impl Trainer {
             run,
             learner,
             collector,
+            ahead: None,
+            tuned: 0,
             crowd,
             opponents,
             replay,
@@ -135,20 +150,45 @@ impl Trainer {
     /// One round of playing and learning.
     pub fn update(&mut self) -> Result<Row> {
         let begin = Instant::now();
-        let mut time = Timing::default();
         let step = self.state.step;
         let weights = self.cfg.rewards.at(step);
-        let rollout = self.collector.collect(&self.learner, &self.crowd, &weights)?;
-        time.play = begin.elapsed().as_secs_f64();
-        for g in &rollout.goals {
-            if let Some(step) = self.opponents[g.slot] {
-                self.state.league.goal(step, g.mode, g.ours);
+        let rollout = match self.ahead.take() {
+            Some(rollout) => rollout,
+            None => {
+                self.learner.publish();
+                let rollout = self.collector.collect(&self.learner.actor, &self.crowd, &weights, 0)?;
+                self.count_goals(&rollout);
+                rollout
             }
-        }
+        };
+        let extra_rows = if self.replay.len >= 1024 && !self.cfg.sil.weight.is_off() { sil_rows(&self.cfg) } else { 0 };
+        // The kernels for a new size are timed first, which takes a quiet GPU.
+        let batch = self.cfg.ppo.minibatch + extra_rows;
+        let ready = std::mem::replace(&mut self.tuned, batch) == batch;
 
         let mark = Instant::now();
-        let (stats, extra) = self.learn(&rollout, &mut time)?;
-        time.learn = mark.elapsed().as_secs_f64() - time.judge;
+        let mut lesson = Lesson { cfg: &self.cfg, state: &mut self.state, learner: &mut self.learner, replay: &mut self.replay, rng: &mut self.rng };
+        let (stats, extra, learn) = if self.cfg.ppo.play_ahead && ready {
+            lesson.learner.publish();
+            let (gpu, actor) = (lesson.learner.gpu.clone(), lesson.learner.actor.clone());
+            let base = if rollout.base == 0 { self.collector.rows() } else { 0 };
+            let (collector, crowd, weights) = (&mut self.collector, &self.crowd, &weights);
+            gpu.share(Some(self.cfg.ppo.horizon));
+            let (learned, next) = std::thread::scope(|s| {
+                let next = s.spawn(move || collector.collect(&actor, crowd, weights, base));
+                let learned = lesson.learn(&rollout, extra_rows).map(|(stats, extra)| (stats, extra, mark.elapsed()));
+                (learned, next.join().expect("a play thread panicked"))
+            });
+            gpu.share(None);
+            let next = next?;
+            self.count_goals(&next);
+            self.ahead = Some(next);
+            learned?
+        } else {
+            let (stats, extra) = lesson.learn(&rollout, extra_rows)?;
+            (stats, extra, mark.elapsed())
+        };
+        let time = Timing { play: rollout.seconds, learn: learn.as_secs_f64() };
 
         self.state.updates += 1;
         self.state.step += rollout.moves.len() as u64;
@@ -174,73 +214,13 @@ impl Trainer {
         Ok(row)
     }
 
-    fn learn(&mut self, rollout: &Rollout, time: &mut Timing) -> Result<(TrainStats, Extra)> {
-        let mark = Instant::now();
-        let step = self.state.step;
-        let (moves, players) = (&rollout.moves, self.collector.players);
-        let gamma = self.cfg.ppo.gamma.at(step);
-        let old_scale = self.state.returns.get();
-        let mut values = self.learner.values(moves.len(), rollout.stored)?;
-        time.judge = mark.elapsed().as_secs_f64();
-        values.iter_mut().for_each(|v| *v *= old_scale);
-        let targets = update::advantages(moves, &values, players, gamma, self.cfg.ppo.lambda);
-        self.state.returns.add(&targets.returns);
-        let scale = self.state.returns.get();
-
-        let mut adv = targets.advantages;
-        update::normalize(&mut adv);
-        let ints: Vec<[u32; 4]> = moves.iter().map(|m| m.ints).collect();
-        let mut floats: Vec<[f32; 4]> = (0..moves.len()).map(|i| [moves[i].logp, adv[i], targets.returns[i] / scale, 1.0]).collect();
-
-        // Keep the best new moves for later before they are overwritten.
-        let sil = &self.cfg.sil;
-        let mut added = 0;
-        if sil.enabled {
-            let decisions = sil.seconds * 120.0 / self.cfg.game.tick_skip as f32;
-            let mut good = update::imitation_candidates(moves, &values, players, gamma, decisions as usize);
-            self.rng.shuffle(&mut good);
-            // Turn over at most an eighth of the memory per update.
-            good.truncate(sil.replay / 8);
-            added = good.len();
-            let plain: Vec<[f32; 4]> = floats.clone();
-            for (row, ret) in &good {
-                floats[*row as usize] = [0.0, 0.0, ret / scale, -1.0];
+    /// Credit the old versions on the other side. They must not have changed since these games.
+    fn count_goals(&mut self, rollout: &Rollout) {
+        for g in &rollout.goals {
+            if let Some(step) = self.opponents[g.slot] {
+                self.state.league.goal(step, g.mode, g.ours);
             }
-            self.learner.store_samples(0, &ints, &floats);
-            let rows: Vec<u32> = good.iter().map(|g| g.0).collect();
-            self.learner.move_rows(&self.replay.add(&rows));
-            floats = plain;
         }
-
-        let mut rows: Vec<u32> = (0..moves.len() as u32).collect();
-        self.learner.store_samples(0, &ints, &floats);
-        let extra_rows = if self.replay.len >= 1024 && !sil.weight.is_off() { sil_rows(&self.cfg) } else { 0 };
-        let index = update::schedule(&mut rows, &self.cfg.ppo, (extra_rows > 0).then_some((&self.replay, extra_rows)), &mut self.rng);
-        let sil_weight = sil.weight.at(step);
-        // Replayed rows are averaged over fresh rows, so scale by their share.
-        let share = extra_rows as f32 / self.cfg.ppo.minibatch as f32;
-        let balance = if share > 0.0 { 1.0 / share } else { 0.0 };
-        let loss = LossConfig {
-            learning_rate: self.cfg.ppo.learning_rate.at(step) * self.state.lr_scale,
-            clip: self.cfg.ppo.clip,
-            entropy: self.cfg.ppo.entropy.at(step),
-            value: self.cfg.ppo.value,
-            sil_policy: sil_weight * balance,
-            sil_value: sil_weight * sil.value_weight * balance,
-        };
-        let batch = self.cfg.ppo.minibatch + extra_rows;
-        let stats = self.learner.train(&index, batch, self.cfg.ppo.minibatch, &loss)?;
-        ensure!(
-            stats.grad_norm.is_finite() && stats.kl.is_finite(),
-            "training blew up (the gradient is no longer a number). Lower ppo.learning_rate and continue from the last checkpoint."
-        );
-
-        // How much of the returns the critic explains.
-        let mean = targets.returns.iter().sum::<f32>() / moves.len() as f32;
-        let total: f32 = targets.returns.iter().map(|r| (r - mean).powi(2)).sum();
-        let missed: f32 = targets.returns.iter().zip(&values).map(|(r, v)| (r - v).powi(2)).sum();
-        let extra = Extra { explained: 1.0 - missed / total.max(1e-9), added, learning_rate: loss.learning_rate, entropy_weight: loss.entropy };
-        Ok((stats, extra))
     }
 
     /// Nudge the learning rate toward the wanted policy change per update.
@@ -296,7 +276,6 @@ impl Trainer {
         let mut row: Row = vec![
             ("speed/steps_per_second", steps as f64 / seconds),
             ("speed/play_ms", time.play * 1e3),
-            ("speed/judge_ms", time.judge * 1e3),
             ("speed/learn_ms", time.learn * 1e3),
             ("game/reward_per_step", rollout.moves.iter().map(|m| m.reward as f64).sum::<f64>() / n),
             ("game/goals_per_minute", per(g.goals, minutes)),
@@ -335,6 +314,88 @@ impl Trainer {
             row.push(("league/versions", self.state.league.versions.len() as f64));
         }
         row
+    }
+}
+
+/// What learning touches. The games being played meanwhile use the rest of the [`Trainer`].
+struct Lesson<'a> {
+    cfg: &'a Config,
+    state: &'a mut State,
+    learner: &'a mut Learner,
+    replay: &'a mut Replay,
+    rng: &'a mut Rng,
+}
+
+impl Lesson<'_> {
+    fn learn(&mut self, rollout: &Rollout, extra_rows: usize) -> Result<(TrainStats, Extra)> {
+        let step = self.state.step;
+        let (moves, players) = (&rollout.moves, rollout.players);
+        let gamma = self.cfg.ppo.gamma.at(step);
+        let ints: Vec<[u32; 4]> = moves.iter().map(|m| m.ints).collect();
+        // The network may have changed since it played these moves. Looking at them again lets
+        // PPO start from what it would do now.
+        let (mut values, logps) = self.learner.review(rollout.base, moves.len(), rollout.stored, &ints)?;
+        let scale = self.state.returns.get();
+        values.iter_mut().for_each(|v| *v *= scale);
+        let targets = update::advantages(moves, &values, players, gamma, self.cfg.ppo.lambda);
+        self.state.returns.add(&targets.returns);
+        let scale = self.state.returns.get();
+
+        let mut adv = targets.advantages;
+        update::normalize(&mut adv);
+        for ((a, now), m) in adv.iter_mut().zip(&logps).zip(moves) {
+            *a *= update::relevance(m.logp, *now);
+        }
+        let mut floats: Vec<[f32; 4]> = (0..moves.len()).map(|i| [logps[i], adv[i], targets.returns[i] / scale, 1.0]).collect();
+
+        // Keep the best new moves for later before they are overwritten.
+        let sil = &self.cfg.sil;
+        let mut added = 0;
+        if sil.enabled {
+            let decisions = sil.seconds * 120.0 / self.cfg.game.tick_skip as f32;
+            let mut good = update::imitation_candidates(moves, &values, players, gamma, decisions as usize);
+            self.rng.shuffle(&mut good);
+            // Turn over at most an eighth of the memory per update.
+            good.truncate(sil.replay / 8);
+            added = good.len();
+            let plain: Vec<[f32; 4]> = floats.clone();
+            for (row, ret) in &good {
+                floats[*row as usize] = [0.0, 0.0, ret / scale, -1.0];
+            }
+            self.learner.store_samples(rollout.base, &ints, &floats);
+            let rows: Vec<u32> = good.iter().map(|g| rollout.base as u32 + g.0).collect();
+            self.learner.move_rows(&self.replay.add(&rows));
+            floats = plain;
+        }
+
+        let rows = (0..moves.len()).map(|i| (rollout.base + i) as u32).collect();
+        self.learner.store_samples(rollout.base, &ints, &floats);
+        let index = update::schedule(rows, &self.cfg.ppo, (extra_rows > 0).then_some((&*self.replay, extra_rows)), self.rng);
+        let sil_weight = sil.weight.at(step);
+        // Replayed rows are averaged over fresh rows, so scale by their share.
+        let share = extra_rows as f32 / self.cfg.ppo.minibatch as f32;
+        let balance = if share > 0.0 { 1.0 / share } else { 0.0 };
+        let loss = LossConfig {
+            learning_rate: self.cfg.ppo.learning_rate.at(step) * self.state.lr_scale,
+            clip: self.cfg.ppo.clip,
+            entropy: self.cfg.ppo.entropy.at(step),
+            value: self.cfg.ppo.value,
+            sil_policy: sil_weight * balance,
+            sil_value: sil_weight * sil.value_weight * balance,
+        };
+        let batch = self.cfg.ppo.minibatch + extra_rows;
+        let stats = self.learner.train(&index, batch, self.cfg.ppo.minibatch, &loss)?;
+        ensure!(
+            stats.grad_norm.is_finite() && stats.kl.is_finite(),
+            "training blew up (the gradient is no longer a number). Lower ppo.learning_rate and continue from the last checkpoint."
+        );
+
+        // How much of the returns the critic explains.
+        let mean = targets.returns.iter().sum::<f32>() / moves.len() as f32;
+        let total: f32 = targets.returns.iter().map(|r| (r - mean).powi(2)).sum();
+        let missed: f32 = targets.returns.iter().zip(&values).map(|(r, v)| (r - v).powi(2)).sum();
+        let extra = Extra { explained: 1.0 - missed / total.max(1e-9), added, learning_rate: loss.learning_rate, entropy_weight: loss.entropy };
+        Ok((stats, extra))
     }
 }
 
