@@ -193,6 +193,7 @@ impl Trainer {
         self.state.updates += 1;
         self.state.step += rollout.moves.len() as u64;
         self.steer(stats.kl);
+        self.state.entropy.update(self.cfg.ppo.target_entropy.at(self.state.step), stats.entropy);
         if self.cfg.ema.enabled {
             self.learner.update_ema(1.0 - self.cfg.ema.decay);
         }
@@ -378,7 +379,7 @@ impl Lesson<'_> {
         let loss = LossConfig {
             learning_rate: self.cfg.ppo.learning_rate.at(step) * self.state.lr_scale,
             clip: self.cfg.ppo.clip,
-            entropy: self.cfg.ppo.entropy.at(step),
+            entropy: self.cfg.ppo.entropy.at(step) * self.state.entropy.scale,
             value: self.cfg.ppo.value,
             sil_policy: sil_weight * balance,
             sil_value: sil_weight * sil.value_weight * balance,

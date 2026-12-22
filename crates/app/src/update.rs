@@ -144,6 +144,42 @@ pub fn schedule(mut rows: Vec<u32>, ppo: &PpoConfig, replay: Option<(&Replay, us
     out
 }
 
+/// Holds the policy's entropy at a target by scaling the entropy bonus.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EntropySteer {
+    /// Multiplies the bonus.
+    pub scale: f32,
+    /// Slowly learned part of the scale, as a logarithm: what it takes to stay on target.
+    drift: f32,
+}
+
+impl Default for EntropySteer {
+    fn default() -> Self {
+        Self { scale: 1.0, drift: 0.0 }
+    }
+}
+
+impl EntropySteer {
+    /// The scale stays within this factor either way.
+    const RANGE: f32 = 10.0;
+
+    pub fn update(&mut self, target: f32, entropy: f32) {
+        if target <= 0.0 {
+            *self = Self::default();
+            return;
+        }
+        let limit = Self::RANGE.ln();
+        let miss = target - entropy;
+        // The direct part answers at once and keeps the slow part from swinging back and forth.
+        let wanted = self.drift + 10.0 * miss;
+        // At the limit there is nothing to learn from missing further.
+        if wanted.abs() < limit || wanted * miss < 0.0 {
+            self.drift = (self.drift + 0.1 * miss).clamp(-limit, limit);
+        }
+        self.scale = (self.drift + 10.0 * miss).clamp(-limit, limit).exp();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +231,25 @@ mod tests {
         assert_eq!(r.add(&[7, 8]), [[7, 100], [8, 101]]);
         assert_eq!(r.add(&[9, 10]), [[9, 102], [10, 100]]);
         assert_eq!(r.len, 3);
+    }
+
+    /// A made-up policy that slowly settles where the bonus pushes it.
+    #[test]
+    fn entropy_reaches_its_target_and_stays() {
+        for lag in [30.0, 100.0, 300.0] {
+            let (mut steer, mut entropy) = (EntropySteer::default(), 0.95f32);
+            for (target, updates) in [(0.6, 6000), (0.35, 6000), (0.5, 6000)] {
+                for i in 0..updates {
+                    steer.update(target, entropy);
+                    let settles = (0.6 + 0.3 * steer.scale.ln()).clamp(0.0, 1.0);
+                    entropy += (settles - entropy) / lag;
+                    assert!(entropy > 0.3, "fell to {entropy} with lag {lag}");
+                    assert!(i < 4000 || (entropy - target).abs() < 0.01, "{entropy} is not {target} with lag {lag}");
+                }
+            }
+        }
+        let mut steer = EntropySteer { scale: 3.0, drift: 1.0 };
+        steer.update(0.0, 0.5);
+        assert_eq!(steer, EntropySteer::default());
     }
 }

@@ -3,6 +3,13 @@
 Newest first. Speeds are from a laptop with a Ryzen 7 7445HS and an RTX 4050, see
 [the README](README.md#-speed) for the settings.
 
+## 2026-12-22: Entropy target
+
+**Added**
+- `ppo.target_entropy` holds the bot at a chosen amount of randomness by adjusting the entropy bonus as it
+  trains. It takes a number or a schedule, and is off by default. See
+  [the options](docs/configuration.md).
+
 ## 2026-12-22: Faster training
 
 **Faster**

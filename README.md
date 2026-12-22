@@ -31,7 +31,7 @@
 | 🎯 | **Starter rewards** that get a new bot driving, touching and scoring. Change them in one place |
 | 🏆 | **PFSP league**: plays its old selves, mostly the ones that still beat it, and gets an Elo rating |
 | 💡 | **Muon + AdamW**, SwiGLU, LeakyReLU, RMS norm. Half precision where the GPU is good at it |
-| 🔁 | **Switches** for self-imitation (SIL), weight averaging (EMA), a KL target and schedules |
+| 🔁 | **Switches** for self-imitation (SIL), weight averaging (EMA), a KL target, an entropy target and schedules |
 | 👥 | **1v1, 2v2, 3v3**, or all three in one network |
 | 💾 | **Stop whenever you like.** The same command continues where it left off |
 

@@ -21,7 +21,7 @@ use goofppo_gpu::OptimState;
 use goofppo_model::{NetSpec, Weights, load_tensors, load_weights, save_tensors, save_weights};
 use serde::{Deserialize, Serialize};
 
-use crate::{config::Config, league::League, update::ReturnScale};
+use crate::{config::Config, league::League, update::{EntropySteer, ReturnScale}};
 
 /// Everything besides the weights that has to survive a restart.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -31,13 +31,16 @@ pub struct State {
     pub seconds: f64,
     /// Learning rate multiplier found by `ppo.target_kl`.
     pub lr_scale: f32,
+    /// Entropy bonus multiplier found by `ppo.target_entropy`.
+    #[serde(default)]
+    pub entropy: EntropySteer,
     pub returns: ReturnScale,
     pub league: League,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { step: 0, updates: 0, seconds: 0.0, lr_scale: 1.0, returns: ReturnScale::default(), league: League::default() }
+        Self { step: 0, updates: 0, seconds: 0.0, lr_scale: 1.0, entropy: EntropySteer::default(), returns: ReturnScale::default(), league: League::default() }
     }
 }
 

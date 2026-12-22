@@ -101,7 +101,10 @@ pub struct PpoConfig {
     pub gamma: Schedule,
     pub lambda: f32,
     pub clip: f32,
+    /// Entropy bonus. With a target, the bonus it starts from.
     pub entropy: Schedule,
+    /// Steer the bonus so the policy keeps this much entropy, 1 being fully random. 0 = off.
+    pub target_entropy: Schedule,
     pub value: f32,
     /// Play the next games while learning from the last ones.
     pub play_ahead: bool,
@@ -121,6 +124,7 @@ impl Default for PpoConfig {
             lambda: 0.95,
             clip: 0.2,
             entropy: 0.01.into(),
+            target_entropy: 0.0.into(),
             value: 0.5,
             play_ahead: true,
             target_kl: 0.0,
@@ -234,6 +238,7 @@ impl Config {
         ensure!(p.players >= 64 && p.horizon >= 2, "ppo.players must be at least 64 and ppo.horizon at least 2");
         ensure!(p.minibatch >= 256 && p.minibatch.is_multiple_of(256), "ppo.minibatch must be a multiple of 256");
         ensure!(p.epochs >= 1, "ppo.epochs must be at least 1");
+        ensure!([0, u64::MAX].iter().all(|s| (0.0..1.0).contains(&p.target_entropy.at(*s))), "ppo.target_entropy must be at least 0 and below 1");
         ensure!((0.0..1.0).contains(&self.league.share), "league.share must be at least 0 and below 1");
         ensure!(self.league.opponents >= 1 && self.league.keep >= 2, "league.opponents must be at least 1 and league.keep at least 2");
         ensure!((0.0..=1.0).contains(&self.sil.share) && self.sil.replay >= 1024, "sil.share must be 0 to 1 and sil.replay at least 1024");

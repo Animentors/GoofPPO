@@ -229,7 +229,7 @@ fn hidden(name: &str, cfg: &Config) -> bool {
         // `kl` and `value_explained` cover these.
         "learn/clipped" | "learn/value_error" | "learn/return_scale" => true,
         "learn/learning_rate" => cfg.ppo.target_kl <= 0.0 && matches!(cfg.ppo.learning_rate, Schedule::Fixed(_)),
-        "learn/entropy_weight" => matches!(cfg.ppo.entropy, Schedule::Fixed(_)),
+        "learn/entropy_weight" => cfg.ppo.target_entropy == Schedule::Fixed(0.0) && matches!(cfg.ppo.entropy, Schedule::Fixed(_)),
         _ => false,
     }
 }

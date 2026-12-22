@@ -75,6 +75,16 @@ output layers with AdamW. `"adamw"` uses AdamW for everything.
 **KL target** (`ppo.target_kl`, off). Raises or lowers the learning rate so that every update changes
 the policy by about the same amount. Try 0.01.
 
+**Entropy target** (`ppo.target_entropy`, off). Steers the entropy bonus so that the bot stays this
+random, where 1 is fully random. `ppo.entropy` is then the bonus it starts from, and it moves at most
+10 times up or down from there. This stays at 0.6 for 2 billion steps, then falls to 0.35 over the next
+10 billion:
+
+```toml
+[ppo]
+target_entropy = { from = 0.6, to = 0.35, steps = 10e9, after = 2e9 }
+```
+
 **Action delay** (`game.action_delay`, off). New actions take effect a few ticks late, as in the real
 game.
 
@@ -85,7 +95,7 @@ game.
 | Rating | Rises, quickly at first. It compares versions of this run only, starting at 0 |
 | KL | About 0.005 to 0.02. Much higher: lower `learning_rate` |
 | Clipped | 5 to 20 percent |
-| Entropy | Falls slowly. If it drops near 0 early, raise `entropy` |
+| Entropy | Falls slowly. If it drops near 0 early, raise `entropy`. If it stays near 1, lower it. Or set `target_entropy` |
 | Explained | How well the critic predicts returns. Climbs toward 1 |
 | Touches, goals, speed, time in air | How the bot actually plays. Trust these over the losses |
 

@@ -74,6 +74,7 @@ gamma = 0.993                # (S) discount per decision; 0.993 looks about 10 s
 lambda = 0.95                # GAE
 clip = 0.2
 entropy = 0.01               # (S)
+target_entropy = 0.0         # (S) steer the bonus to hold this much entropy, 1 = fully random; 0 = off
 value = 0.5                  # weight of the critic's loss
 play_ahead = true            # play the next games while learning from the last ones; much faster
 target_kl = 0.0              # steer the learning rate toward this much KL per update; 0 = off
