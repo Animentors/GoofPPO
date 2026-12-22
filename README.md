@@ -108,36 +108,33 @@ to_ball = { from = 0.1, to = 0.0, steps = 5e8 }     # fades out over 500M steps
 
 ## ⚡ Speed
 
-Same laptop (Ryzen 7 7445HS, RTX 4050 6 GB), same settings, 1v1. Each trainer ran **alone**, twice.
+1v1 self-play on a laptop with a Ryzen 7 7445HS and an RTX 4050. Each trainer ran alone.
 
-| 🥊 Self-play, Adam | **GoofPPO** | [buta-ppo](https://github.com/ButaMasta/buta-ppo) | [GigaLearnCPP](https://github.com/ZealanL/GigaLearnCPP-Leak) |
-|---|:-:|:-:|:-:|
-| **Steps per second** | 🟩 **405,000** | 🟨 232,000 | 🟥 61,000 |
-| Physics ticks per second, while training | **1,620,000** | 930,000 | 250,000 |
-| Playing, per update | 298 ms, at the same time as learning | **268 ms** | 860 ms |
-| Learning, per update | 322 ms | **295 ms** | 1,270 ms |
+| | Steps per second | Physics ticks per second |
+|---|--:|--:|
+| **GoofPPO** | **405,000** | **1,620,000** |
+| [Bathysphere](https://github.com/NotFabii/Bathysphere) * | 259,000 | 1,030,000 |
+| [buta-ppo](https://github.com/ButaMasta/buta-ppo) | 232,000 | 930,000 |
+| [GigaLearnCPP](https://github.com/ZealanL/GigaLearnCPP-Leak) | 61,000 | 250,000 |
 
-| 🏆 Muon, 20% old opponents | **GoofPPO** | buta-ppo | GigaLearnCPP |
-|---|:-:|:-:|:-:|
-| **Steps per second** | 🟩 **344,000** | 🟨 207,000 | not available |
-| Physics ticks per second, while training | **1,640,000** | 920,000 | |
-
-[Bathysphere](https://github.com/NotFabii/Bathysphere) runs its physics on the GPU, so it gets faster with more cars:
-
-| 🌊 Steps per second, by number of cars | 2,048 | 4,096 | 8,192 | 16,384 |
-|---|:-:|:-:|:-:|:-:|
-| **GoofPPO** | 🟩 **419,000** | 🟩 **434,000** | 🟩 **438,000** | 🟨 446,000 |
-| Bathysphere | 259,000 | 338,000 | 403,000 | 🟨 441,000 |
-
-16,384 is a tie: the difference is no bigger than between two runs of the same trainer.
-
-GoofPPO plays the next games while it learns from the last ones (`ppo.play_ahead`), the others take turns.
-Bots trained for 40M steps with and without it were about equally good, two of each.
+<sub>* With slightly different settings, where GoofPPO does 419,000. Bathysphere catches up with more cars.</sub>
 
 <details>
-<summary><b>Settings used</b>, and how it was measured</summary>
+<summary><b>More results and settings</b></summary>
 
-| | First two tables | Bathysphere table |
+**By number of cars**, in steps per second. Bathysphere runs its physics on the GPU, so it gains the most.
+16,384 is a tie.
+
+| | 2,048 | 4,096 | 8,192 | 16,384 |
+|---|--:|--:|--:|--:|
+| GoofPPO | 419,000 | 434,000 | 438,000 | 446,000 |
+| Bathysphere | 259,000 | 338,000 | 403,000 | 441,000 |
+
+**With Muon and 20% old opponents:** GoofPPO 344,000 and buta-ppo 207,000 steps per second.
+
+**Settings**
+
+| | GoofPPO, buta-ppo, GigaLearnCPP | Against Bathysphere |
 |---|---|---|
 | Network | shared 512 × 3, policy 512 × 2, critic 512 × 2, ReLU, about 1.7M parameters | the same |
 | Normalized layers | yes | no |
@@ -146,9 +143,11 @@ Bots trained for 40M steps with and without it were about equally good, two of e
 | Game | tick skip 8, 30% kickoffs and 70% random starts, episodes end after 10 s without a touch | tick skip 8, kickoffs only, episodes end after 150 s |
 | Physics | RocketSim v3 (GoofPPO), 0.3.3 (buta-ppo), 2.1.1 C++ (GigaLearnCPP) | RocketSim v3 (GoofPPO), its own on the GPU (Bathysphere) |
 
-- The numbers are the middle of 25 updates. GigaLearnCPP waits for games to finish, so its updates vary in
+- Every test ran twice. The numbers are the middle of 25 updates. GigaLearnCPP waits for games to finish, so its updates vary in
   size: its number is all steps divided by all time, scaled to 131,072 steps per update. The middle of its own
   readout was 72,000. Half-precision inference did not make it faster here.
+- GoofPPO plays the next games while it learns from the last ones (`ppo.play_ahead`), the others take turns.
+  Bots trained for 40M steps with and without it were about equally good, two of each.
 - buta-ppo and GigaLearnCPP were measured when GoofPPO first came out, and not again since.
 - Bathysphere's own trainer was given the network and batch settings above. By default it uses others.
 - Observations and rewards are similar, not identical. GoofPPO uses AdamW without weight decay, which equals Adam.
