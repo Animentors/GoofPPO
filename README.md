@@ -171,7 +171,8 @@ Offline matches only. Never use bots in online matchmaking.
 ## 📚 More
 
 [How it works](docs/how-it-works.md) · [Configuration](docs/configuration.md) ·
-[Rewards, starts and observations](docs/extending.md) · [RLBot](docs/rlbot.md)
+[Rewards, starts and observations](docs/extending.md) · [RLBot](docs/rlbot.md) ·
+[Changelog](CHANGELOG.md)
 
 Pull requests are welcome. Please run `cargo clippy --workspace --all-targets --release` and
 `cargo test --workspace --release` first.
