@@ -25,7 +25,7 @@ The settings you are most likely to touch:
 | `ppo.play_ahead` | `true` | Play the next games while learning from the last ones. Much faster |
 | `ppo.learning_rate` | `3e-4` | |
 | `ppo.gamma` | `0.993` | How far ahead the bot looks: about 10 seconds |
-| `ppo.entropy` | `0.01` | Higher keeps the bot more random, and exploring |
+| `ppo.target_entropy` | 0.6, later 0.35 | How random the bot stays, 1 being fully random. Higher explores more |
 | `game.tick_skip` | `8` | Physics ticks per decision, 120 ticks per second |
 
 ### Schedules
@@ -34,7 +34,7 @@ Settings marked `(S)` in `default.toml` accept a number, or a change over time:
 
 ```toml
 [ppo]
-entropy = { from = 0.01, to = 0.002, steps = 2e9 }                 # over the first 2 billion steps
+gamma = { from = 0.99, to = 0.995, steps = 2e9 }                   # over the first 2 billion steps
 learning_rate = { from = 3e-4, to = 1e-4, steps = 1e9, after = 1e9 } # between 1B and 2B
 ```
 
@@ -75,10 +75,10 @@ output layers with AdamW. `"adamw"` uses AdamW for everything.
 **KL target** (`ppo.target_kl`, off). Raises or lowers the learning rate so that every update changes
 the policy by about the same amount. Try 0.01.
 
-**Entropy target** (`ppo.target_entropy`, off). Steers the entropy bonus so that the bot stays this
+**Entropy target** (`ppo.target_entropy`, on). Steers the entropy bonus so that the bot stays this
 random, where 1 is fully random. `ppo.entropy` is then the bonus it starts from, and it moves at most
-10 times up or down from there. This stays at 0.6 for 2 billion steps, then falls to 0.35 over the next
-10 billion:
+10 times up or down from there. The default stays at 0.6 for 2 billion steps, then falls to 0.35 over
+the next 10 billion. `target_entropy = 0.0` turns it off and leaves the bonus to `ppo.entropy`:
 
 ```toml
 [ppo]
@@ -95,7 +95,7 @@ game.
 | Rating | Rises, quickly at first. It compares versions of this run only, starting at 0 |
 | KL | About 0.005 to 0.02. Much higher: lower `learning_rate` |
 | Clipped | 5 to 20 percent |
-| Entropy | Falls slowly. If it drops near 0 early, raise `entropy`. If it stays near 1, lower it. Or set `target_entropy` |
+| Entropy | Falls toward `target_entropy` and stays near it. Raise the target if the bot stops trying new things |
 | Explained | How well the critic predicts returns. Climbs toward 1 |
 | Touches, goals, speed, time in air | How the bot actually plays. Trust these over the losses |
 

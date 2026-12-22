@@ -124,7 +124,7 @@ impl Default for PpoConfig {
             lambda: 0.95,
             clip: 0.2,
             entropy: 0.01.into(),
-            target_entropy: 0.0.into(),
+            target_entropy: Schedule::Linear { from: 0.6, to: 0.35, steps: 10e9, after: 2e9 },
             value: 0.5,
             play_ahead: true,
             target_kl: 0.0,
