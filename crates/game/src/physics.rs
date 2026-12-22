@@ -7,6 +7,8 @@ use glam::{Mat3A, Vec3A};
 pub use rocketsim::{CarControls as Controls, Team};
 use rocketsim::{Arena, ArenaConfig, ArenaEvent, ArenaMemWeightMode, ArenaStepBuffers, BallState, CarBodyConfig, CarCore, GameMode, PhysState};
 
+use crate::view::flip_left;
+
 pub const PADS: usize = 34;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -21,6 +23,11 @@ pub struct Car {
     pub on_ground: bool,
     /// On the ground, or with a double jump or dodge left.
     pub can_jump: bool,
+    /// See [`crate::CarView`] for these.
+    pub flip_left: f32,
+    pub jumping: bool,
+    pub flipping: bool,
+    pub flip_seconds: f32,
     pub demoed: bool,
     /// Touched the ball during the last step.
     pub touched: bool,
@@ -173,6 +180,10 @@ impl Batch {
                 boost: s.boost,
                 on_ground: s.is_on_ground(),
                 can_jump: s.has_flip_or_jump(),
+                flip_left: flip_left(s.has_flip_or_jump(), s.has_jumped && !s.is_on_ground(), s.air_time_since_jump),
+                jumping: s.is_jumping,
+                flipping: s.is_flipping,
+                flip_seconds: if s.is_flipping { s.flip_time } else { 0.0 },
                 demoed: s.is_demoed,
                 ..*car
             };

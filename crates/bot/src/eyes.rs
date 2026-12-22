@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use catsim_correct::core::{CarIn, CarOut, Corrected, Corrector, Frame, Phase};
-use goofppo_game::{BotSettings, CarView, GameView, PADS, action::Controls, obs::PAD_XY};
+use goofppo_game::{BotSettings, CarView, FLIP_WINDOW, GameView, PADS, action::Controls, flip_left, obs::PAD_XY};
 use glam::Vec3A;
 use rlbot::flat::{AirState, FieldInfo, GamePacket, PlayerInfo, Vector3};
 
@@ -166,6 +166,7 @@ fn car_in(p: &PlayerInfo) -> CarIn {
 }
 
 fn corrected_car(c: &CarOut, p: &PlayerInfo) -> CarView {
+    let can_jump = c.is_on_ground || (!c.has_flipped && !c.has_double_jumped && c.air_time_since_jump < 1.25);
     CarView {
         orange: p.team == 1,
         pos: narrow(c.pos),
@@ -175,7 +176,11 @@ fn corrected_car(c: &CarOut, p: &PlayerInfo) -> CarView {
         up: narrow(c.rot[2]),
         boost: c.boost as f32,
         on_ground: c.is_on_ground,
-        can_jump: c.is_on_ground || (!c.has_flipped && !c.has_double_jumped && c.air_time_since_jump < 1.25),
+        can_jump,
+        flip_left: flip_left(can_jump, c.has_jumped && !c.is_on_ground, c.air_time_since_jump as f32),
+        jumping: c.is_jumping,
+        flipping: c.is_flipping,
+        flip_seconds: if c.is_flipping { c.flip_time as f32 } else { 0.0 },
         demoed: c.is_demoed,
     }
 }
@@ -184,6 +189,9 @@ fn plain_car(p: &PlayerInfo) -> CarView {
     let r = &p.physics.rotation;
     let (forward, up) = axes(r.pitch, r.yaw, r.roll);
     let on_ground = p.air_state == AirState::OnGround;
+    // The jump timer only runs after a jump; falling off a wall leaves the dodge available.
+    let can_jump = on_ground || (!p.has_double_jumped && !p.has_dodged && (!p.has_jumped || p.dodge_timeout > 0.0));
+    let flipping = p.air_state == AirState::Dodging;
     CarView {
         orange: p.team == 1,
         pos: v3(&p.physics.location).into(),
@@ -193,8 +201,11 @@ fn plain_car(p: &PlayerInfo) -> CarView {
         up,
         boost: p.boost,
         on_ground,
-        // The jump timer only runs after a jump; falling off a wall leaves the dodge available.
-        can_jump: on_ground || (!p.has_double_jumped && !p.has_dodged && (!p.has_jumped || p.dodge_timeout > 0.0)),
+        can_jump,
+        flip_left: flip_left(can_jump, p.has_jumped && !on_ground, FLIP_WINDOW - p.dodge_timeout),
+        jumping: p.air_state == AirState::Jumping,
+        flipping,
+        flip_seconds: if flipping { p.dodge_elapsed.max(0.0) } else { 0.0 },
         demoed: p.demolished_timeout > 0.0,
     }
 }

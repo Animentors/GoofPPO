@@ -14,7 +14,7 @@ pub use env::{Env, EnvConfig};
 pub use obs::ObsLayout;
 pub use physics::{PADS, Team, load_meshes};
 pub use schedule::Schedule;
-pub use view::{CarView, GameView};
+pub use view::{CarView, FLIP_WINDOW, GameView, flip_left};
 
 pub const TICKS_PER_SECOND: f32 = 120.0;
 

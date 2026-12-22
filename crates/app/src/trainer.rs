@@ -58,7 +58,7 @@ impl Trainer {
         let precision = if gpu.is_half() { "half precision" } else { "full precision (this GPU has no usable tensor cores)" };
         say(format!("GPU: {}, {precision}", gpu.name()));
 
-        let loaded = resume.map(|dir| checkpoint::load(dir, &spec)).transpose()?;
+        let loaded = resume.map(|dir| checkpoint::load(dir, &spec, cfg.layout())).transpose()?;
         let weights = loaded.as_ref().map_or_else(|| spec.init(cfg.run.seed), |l| l.weights.clone());
         let mut state = loaded.as_ref().map_or_else(State::default, |l| l.state.clone());
 
@@ -140,7 +140,7 @@ impl Trainer {
     fn swap_opponent(&mut self, slot: usize) -> Result<()> {
         if self.cfg.league.enabled && self.log.is_some()
             && let Some(i) = self.state.league.pick(&self.cfg.league, &mut self.rng) {
-                let (step, weights) = self.state.league.load(i, &self.run.league())?;
+                let (step, weights) = self.state.league.load(i, &self.run.league(), self.cfg.layout())?;
                 self.crowd.replace(&self.learner.gpu, slot, &weights);
                 self.opponents[slot] = Some(step);
             }

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use goofppo_game::{BOT_FILE, BotSettings};
-use goofppo_model::{NetSpec, load_weights, save_weights};
+use goofppo_model::{NetSpec, load_fitting, save_weights};
 
 use crate::play::Bot;
 
@@ -21,7 +21,7 @@ pub fn export(from: &Path, name: Option<String>, out: &Path, ema: bool, greedy: 
     let (spec, weights): (NetSpec, _) = if ema {
         let path = from.join("ema.safetensors");
         ensure!(path.is_file(), "this checkpoint has no smoothed weights; turn on [ema] while training");
-        load_weights(&path)?
+        load_fitting(&path, &layout.before())?
     } else {
         (bot.spec.clone(), bot.weights)
     };

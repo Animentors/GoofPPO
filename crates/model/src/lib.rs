@@ -5,7 +5,7 @@ mod cpu;
 mod file;
 mod spec;
 
-pub use file::{load_tensors, load_weights, save_tensors, save_weights};
+pub use file::{load_fitting, load_tensors, load_weights, save_tensors, save_weights};
 pub use spec::{Activation, Head, Layer, ModelConfig, NetSpec, pad};
 
 /// One `Vec` per layer, row-major `[inputs, outputs]`.

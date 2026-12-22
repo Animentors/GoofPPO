@@ -138,6 +138,27 @@ impl NetSpec {
         self.layers.iter().position(|l| l.head == head && l.activation.is_none()).expect("every head has an output")
     }
 
+    /// This network for a wider observation. `place` says where each input was before, if anywhere.
+    pub fn widened(&self, place: &[Option<usize>]) -> Self {
+        let mut out = self.clone();
+        out.obs = place.len();
+        out.layers.iter_mut().filter(|l| l.prev.is_none()).for_each(|l| l.inputs = place.len());
+        out
+    }
+
+    /// The weights that go with [`NetSpec::widened`]. New inputs get zeros, so nothing changes until
+    /// the network learns to use them. Also fits an optimizer's averages, where a layer may be empty.
+    pub fn widen(&self, weights: &Weights, place: &[Option<usize>]) -> Weights {
+        let widen = |l: &Layer, w: &Vec<f32>| {
+            if l.prev.is_some() || w.is_empty() {
+                return w.clone();
+            }
+            let cols = l.cols();
+            place.iter().flat_map(|p| p.map_or_else(|| vec![0.0; cols], |p| w[p * cols..][..cols].to_vec())).collect()
+        };
+        self.layers.iter().zip(weights).map(|(l, w)| widen(l, w)).collect()
+    }
+
     /// Gaussian weights with unit gain. The policy starts near uniform and the critic near zero.
     pub fn init(&self, seed: u64) -> Weights {
         let mut rng = fastrand::Rng::with_seed(seed);

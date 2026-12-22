@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use fastrand::Rng;
-use goofppo_model::{NetSpec, Weights, load_weights, save_weights};
+use goofppo_game::ObsLayout;
+use goofppo_model::{NetSpec, Weights, load_fitting, save_weights};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{LeagueConfig, Pick};
@@ -97,9 +98,9 @@ impl League {
     }
 
     /// The step and the network of version `i`.
-    pub fn load(&self, i: usize, dir: &Path) -> Result<(u64, Weights)> {
+    pub fn load(&self, i: usize, dir: &Path, layout: ObsLayout) -> Result<(u64, Weights)> {
         let step = self.versions[i].step;
-        Ok((step, load_weights(&file(dir, step))?.1))
+        Ok((step, load_fitting(&file(dir, step), &layout.before())?.1))
     }
 
     /// Record a goal between the bot and version `step` in mode `mode` (0 = 1v1).

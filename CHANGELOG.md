@@ -3,6 +3,19 @@
 Newest first. Speeds are from a laptop with a Ryzen 7 7445HS and an RTX 4050, see
 [the README](README.md#-speed) for the settings.
 
+## 2026-12-22: Jump and flip timers
+
+**Added**
+- The bot now sees how much time every car has left to use its flip, whether it is jumping or flipping, and
+  how far into the flip it is. Before, it only knew whether a jump was left.
+
+**Good to know**
+- Runs you already have continue by themselves. The new inputs start at zero weight, so the bot plays the
+  same at first and learns to use them from there. Old opponents still work too.
+- Rebuild the in-game bot with `cargo build --release -p goofppo-bot` before you export again. Bots you
+  exported earlier keep working as they are.
+- Checkpoints saved from now on do not open in older versions of GoofPPO.
+
 ## 2026-12-22: Entropy target
 
 **Added**

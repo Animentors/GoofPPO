@@ -16,7 +16,26 @@ pub struct CarView {
     pub on_ground: bool,
     /// A jump, double jump or dodge is still available.
     pub can_jump: bool,
+    /// Share of the time to use that dodge that is left: 1 without a time limit, 0 when it is gone.
+    pub flip_left: f32,
+    /// Still rising from the jump button.
+    pub jumping: bool,
+    /// In the middle of a dodge, and for how long. 0 seconds otherwise.
+    pub flipping: bool,
+    pub flip_seconds: f32,
     pub demoed: bool,
+}
+
+/// Seconds after a jump in which a car can still dodge.
+pub const FLIP_WINDOW: f32 = 1.25;
+
+/// [`CarView::flip_left`]. `since` counts the seconds since a jump ended, if `jumped`.
+pub fn flip_left(can_jump: bool, jumped: bool, since: f32) -> f32 {
+    match (can_jump, jumped) {
+        (false, _) => 0.0,
+        (true, false) => 1.0,
+        (true, true) => (1.0 - since / FLIP_WINDOW).clamp(0.0, 1.0),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +70,10 @@ impl GameView {
             boost: car.boost,
             on_ground: car.on_ground,
             can_jump: car.can_jump,
+            flip_left: car.flip_left,
+            jumping: car.jumping,
+            flipping: car.flipping,
+            flip_seconds: car.flip_seconds,
             demoed: car.demoed,
         }));
         self.pads.copy_from_slice(&batch.pads[at * PADS..][..PADS]);

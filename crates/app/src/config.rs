@@ -248,7 +248,7 @@ impl Config {
     }
 
     pub fn layout(&self) -> ObsLayout {
-        ObsLayout { max_team: self.modes.largest_team() }
+        ObsLayout::new(self.modes.largest_team())
     }
     pub fn spec(&self) -> Result<NetSpec> {
         NetSpec::new(&self.model, self.layout().padded(), ACTIONS)

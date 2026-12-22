@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use goofppo_game::{Env, ObsLayout, Team, env::End, reward::RewardConfig, start::StartConfig};
 use goofppo_gpu::{Gpu, Learner, OptimConfig, Players, Sizes, WeightSet};
-use goofppo_model::{NetSpec, Weights, load_weights};
+use goofppo_model::{NetSpec, Weights, load_fitting};
 use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 
@@ -26,8 +26,8 @@ pub struct Bot {
 
 impl Bot {
     pub fn load(dir: &Path) -> Result<Self> {
-        let (spec, weights) = load_weights(&dir.join("model.safetensors"))?;
         let config = Config::load(Some(&dir.join("config.toml")), &[])?;
+        let (spec, weights) = load_fitting(&dir.join("model.safetensors"), &config.layout().before())?;
         // runs/<name>/checkpoints/<step>
         let step = dir.file_name().map_or("bot".into(), |n| n.to_string_lossy().into_owned());
         let step = step.parse::<f64>().map_or(step, crate::dashboard::short);

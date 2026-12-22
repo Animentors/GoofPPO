@@ -67,6 +67,16 @@ pub fn load_weights(path: &Path) -> Result<(NetSpec, Weights)> {
     Ok((spec, weights))
 }
 
+/// [`load_weights`] for an observation that has grown: `before` is its earlier size, and where each of
+/// today's inputs was then. A network of that size is widened, and still plays the same.
+pub fn load_fitting(path: &Path, before: &(usize, Vec<Option<usize>>)) -> Result<(NetSpec, Weights)> {
+    let (spec, weights) = load_weights(path)?;
+    if spec.obs == before.0 && before.1.len() != before.0 {
+        return Ok((spec.widened(&before.1), spec.widen(&weights, &before.1)));
+    }
+    Ok((spec, weights))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

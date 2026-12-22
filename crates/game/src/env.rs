@@ -295,7 +295,7 @@ mod tests {
         let weights = RewardConfig { goal: 1.0.into(), concede: (-1.0).into(), ..Default::default() }.at(0);
         for kind in 0..6 {
             for team in 1..=3 {
-                let layout = ObsLayout { max_team: 3 };
+                let layout = ObsLayout::new(3);
                 let cfg = EnvConfig { action_delay: kind as u32 % 3, ..Default::default() };
                 let mut env = Env::new(5, team, &cfg, &only(kind), layout, kind as u64).unwrap();
                 let mut rng = Rng::with_seed(9);

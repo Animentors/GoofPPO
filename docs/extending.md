@@ -27,7 +27,9 @@ is 1 or -1, so that both teams get the situation equally often.
 [`obs.rs`](../crates/game/src/obs.rs) writes the observation in field coordinates that are turned so
 the player always attacks +Y. If you add a value, raise the matching size constant.
 
-Networks trained before the change no longer fit. The test `both_teams_see_the_same_game` catches the
+Networks trained before your change no longer fit, unless you teach `ObsLayout::before` where the old
+values were. It does this for the jump and flip timers: networks from before them get those inputs with
+zero weights when they are loaded. The test `both_teams_see_the_same_game` catches the
 usual mistake of forgetting to turn a value for orange.
 
 The exported bot uses the same code, so there is no second version to keep up to date. Rebuild it

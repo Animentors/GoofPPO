@@ -18,7 +18,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use goofppo_gpu::OptimState;
-use goofppo_model::{NetSpec, Weights, load_tensors, load_weights, save_tensors, save_weights};
+use goofppo_game::ObsLayout;
+use goofppo_model::{NetSpec, Weights, load_fitting, load_tensors, load_weights, save_tensors, save_weights};
 use serde::{Deserialize, Serialize};
 
 use crate::{config::Config, league::League, update::{EntropySteer, ReturnScale}};
@@ -134,24 +135,33 @@ impl RunDir {
     }
 }
 
-pub fn load(dir: &Path, spec: &NetSpec) -> Result<Loaded> {
+/// A checkpoint from before the observation had jump and dodge timers is fitted to `layout`.
+pub fn load(dir: &Path, spec: &NetSpec, layout: ObsLayout) -> Result<Loaded> {
     let state = std::fs::read_to_string(dir.join("state.json")).with_context(|| format!("{} is not a checkpoint", dir.display()))?;
-    let (saved, weights) = load_weights(&dir.join("model.safetensors"))?;
+    let before = layout.before();
+    let model = dir.join("model.safetensors");
+    let old = load_weights(&model)?.0;
+    let (saved, weights) = load_fitting(&model, &before)?;
     ensure!(
         saved == *spec,
         "{} holds a different network. [model] and the largest team in [modes] cannot change in the middle of a run; start a new one with another run.name.",
         dir.display()
     );
     let ema = dir.join("ema.safetensors");
-    let ema = if ema.is_file() { Some(load_weights(&ema)?.1) } else { None };
+    let ema = if ema.is_file() { Some(load_fitting(&ema, &before)?.1) } else { None };
     let (mut tensors, steps) = load_tensors(&dir.join("optimizer.safetensors"))?;
-    let mut moments = |kind: &str| spec.layers.iter().map(|l| tensors.remove(&format!("{kind}.{}", l.name)).unwrap_or_default()).collect();
+    let mut moments = |kind: &str| {
+        let saved: Weights = spec.layers.iter().map(|l| tensors.remove(&format!("{kind}.{}", l.name)).unwrap_or_default()).collect();
+        if old == *spec { saved } else { old.widen(&saved, &before.1) }
+    };
     let optimizer = OptimState { steps: steps.parse()?, m: moments("m"), v: moments("v") };
     Ok(Loaded { state: serde_json::from_str(&state)?, weights, ema, optimizer })
 }
 
 #[cfg(test)]
 mod tests {
+    use goofppo_model::CpuNet;
+
     use super::*;
 
     #[test]
@@ -175,10 +185,41 @@ mod tests {
             run.save(&config, &spec, &state, &weights, (step == 30).then_some(&weights), &optimizer).unwrap();
         }
         assert_eq!(run.steps(), [20, 30]);
-        let back = load(&run.latest().unwrap(), &spec).unwrap();
+        let back = load(&run.latest().unwrap(), &spec, config.layout()).unwrap();
         assert_eq!((back.state.step, back.optimizer.steps), (30, 7));
         assert!(back.weights == weights && back.optimizer.m == optimizer.m && back.optimizer.v == optimizer.v);
-        assert!(back.ema.is_some() && load(&run.checkpoint(20), &spec).unwrap().ema.is_none());
+        assert!(back.ema.is_some() && load(&run.checkpoint(20), &spec, config.layout()).unwrap().ema.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A run from before the jump and dodge timers goes on, and plays the same at first.
+    #[test]
+    fn older_runs_continue() {
+        let root = std::env::temp_dir().join(format!("goofppo-older-{}", std::process::id()));
+        let run = RunDir(root.clone());
+        let mut config = Config::default();
+        (config.model.shared, config.model.policy, config.model.critic) = (vec![32, 32], vec![32], vec![32]);
+        let (layout, spec) = (config.layout(), config.spec().unwrap());
+        let (width, place) = layout.before();
+        let mut older = spec.clone();
+        older.obs = width;
+        older.layers.iter_mut().filter(|l| l.prev.is_none()).for_each(|l| l.inputs = width);
+        let weights = older.init(3);
+        let mut optimizer = OptimState { steps: 7, m: older.init(4), v: older.init(5) };
+        optimizer.v[1].clear();
+        run.save(&config, &older, &State::default(), &weights, Some(&weights), &optimizer).unwrap();
+
+        let back = load(&run.latest().unwrap(), &spec, layout).unwrap();
+        assert!(back.ema.as_ref() == Some(&back.weights) && back.optimizer.v[1].is_empty());
+        for (l, (m, v)) in spec.layers.iter().zip(back.optimizer.m.iter().zip(&back.optimizer.v)) {
+            assert!(m.len() == l.len() && (v.is_empty() || v.len() == l.len()));
+        }
+        // Whatever the new inputs say.
+        let now: Vec<f32> = (0..spec.obs).map(|i| (i as f32 * 0.7).sin()).collect();
+        let mut then = vec![0.0; width];
+        now.iter().zip(&place).for_each(|(v, p)| if let Some(p) = p { then[*p] = *v });
+        let (a, b) = (CpuNet { spec: older, weights }, CpuNet { spec, weights: back.weights });
+        assert_eq!(a.logits(&then), b.logits(&now));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

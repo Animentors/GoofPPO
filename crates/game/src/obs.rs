@@ -19,12 +19,19 @@ const CONTROLS: usize = 8;
 const CAR: usize = 19;
 const SELF_EXTRA: usize = 12;
 const OTHER: usize = 1 + CAR + 9;
+/// Per car: how its jump and its dodge are going.
+const FLIPS: usize = 4;
+/// How long a dodge turns the car.
+const FLIP_SECONDS: f32 = 0.65;
 
 /// Size and options of the observation. The bot reads this from the exported model.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObsLayout {
     /// Largest team size the model must handle. Empty seats are zeros.
     pub max_team: usize,
+    /// With jump and dodge timers. Bots exported before there were any go without.
+    #[serde(default)]
+    pub flips: bool,
 }
 
 struct Writer<'a> {
@@ -70,7 +77,7 @@ impl Seat {
     }
 }
 
-fn write_car(w: &mut Writer, car: &CarView, seat: &Seat) {
+fn write_car(w: &mut Writer, car: &CarView, seat: &Seat, flips: bool) {
     w.vec(seat.pos * POS);
     w.vec(seat.vel * VEL);
     w.vec(seat.ang * ANG);
@@ -80,12 +87,50 @@ fn write_car(w: &mut Writer, car: &CarView, seat: &Seat) {
     w.num(f32::from(car.on_ground));
     w.num(f32::from(car.can_jump));
     w.num(f32::from(car.demoed));
+    if flips {
+        w.num(car.flip_left);
+        w.num(f32::from(car.jumping));
+        w.num(f32::from(car.flipping));
+        w.num((car.flip_seconds / FLIP_SECONDS).min(1.0));
+    }
 }
 
 impl ObsLayout {
+    pub fn new(max_team: usize) -> Self {
+        Self { max_team, flips: true }
+    }
+    fn flip_len(&self) -> usize {
+        if self.flips { FLIPS } else { 0 }
+    }
+    /// Numbers for each of the other cars.
+    fn other_len(&self) -> usize {
+        OTHER + self.flip_len()
+    }
     /// Numbers actually used.
     pub fn len(&self) -> usize {
-        1 + BALL + PADS + CONTROLS + CAR + SELF_EXTRA + (2 * self.max_team - 1) * OTHER
+        1 + BALL + PADS + CONTROLS + CAR + self.flip_len() + SELF_EXTRA + (2 * self.max_team - 1) * self.other_len()
+    }
+    /// The size of this observation before it had jump and dodge timers, and where each of today's
+    /// numbers was in it. Older networks are fitted with this.
+    pub fn before(&self) -> (usize, Vec<Option<usize>>) {
+        let old = Self { flips: false, ..*self };
+        let mut place = Vec::new();
+        let mut from = 0;
+        let mut keep = |place: &mut Vec<Option<usize>>, n: usize| {
+            place.extend((from..from + n).map(Some));
+            from += n;
+        };
+        let new = [None; FLIPS];
+        keep(&mut place, 1 + BALL + PADS + CONTROLS + CAR);
+        place.extend(new);
+        keep(&mut place, SELF_EXTRA);
+        for _ in 0..2 * self.max_team - 1 {
+            keep(&mut place, 1 + CAR);
+            place.extend(new);
+            keep(&mut place, OTHER - 1 - CAR);
+        }
+        place.resize(self.padded(), None);
+        (old.padded(), place)
     }
     pub fn is_empty(&self) -> bool {
         false
@@ -119,7 +164,7 @@ impl ObsLayout {
             w.num(if wait <= 0.0 { 1.0 } else { 0.5 - wait * 0.05 });
         }
         last.into_iter().for_each(|v| w.num(v));
-        write_car(&mut w, car, &seat);
+        write_car(&mut w, car, &seat, self.flips);
         w.vec(seat.local(ball_pos - seat.pos) * POS);
         w.vec(seat.local(ball_vel - seat.vel) * VEL);
         w.vec(seat.local(seat.vel) * VEL);
@@ -137,13 +182,13 @@ impl ObsLayout {
             slots[..n].sort_by(|a, b| a.0.total_cmp(&b.0));
             for s in 0..seats {
                 if s >= n {
-                    w.at += OTHER;
+                    w.at += self.other_len();
                     continue;
                 }
                 let other = &view.cars[slots[s].1];
                 let them = Seat::new(other, turn);
                 w.num(1.0);
-                write_car(&mut w, other, &them);
+                write_car(&mut w, other, &them, self.flips);
                 w.vec(seat.local(them.pos - seat.pos) * POS);
                 w.vec(seat.local(them.vel - seat.vel) * VEL);
                 w.vec(them.local(ball_pos - them.pos) * POS);
@@ -193,6 +238,10 @@ mod tests {
             forward: Vec3A::new(yaw.cos(), yaw.sin(), 0.0),
             up: Vec3A::Z,
             boost: 40.0,
+            can_jump: true,
+            flip_left: 0.4,
+            flipping: orange,
+            flip_seconds: if orange { 0.3 } else { 0.0 },
             ..CarView::default()
         }
     }
@@ -242,7 +291,7 @@ mod tests {
 
     #[test]
     fn both_teams_see_the_same_game() {
-        let layout = ObsLayout { max_team: 1 };
+        let layout = ObsLayout::new(1);
         let (a, b) = (scene(), transform(&scene(), -1.0, -1.0, true));
         let (mut x, mut y) = (vec![0.0; layout.padded()], vec![0.0; layout.padded()]);
         layout.write(&a, 0, &Controls::default(), &mut x);
@@ -250,9 +299,29 @@ mod tests {
         same(&x, &y);
     }
 
+    /// What older networks saw is all still there, and the rest is about jumps and dodges.
+    #[test]
+    fn older_observations_are_part_of_todays() {
+        for max_team in 1..=3 {
+            let layout = ObsLayout::new(max_team);
+            let old = ObsLayout { flips: false, ..layout };
+            let (mut x, mut y) = (vec![0.0; layout.padded()], vec![0.0; old.padded()]);
+            layout.write(&scene(), 0, &Controls::default(), &mut x);
+            old.write(&scene(), 0, &Controls::default(), &mut y);
+            let (width, place) = layout.before();
+            assert_eq!((width, place.len()), (old.padded(), layout.padded()));
+            assert_eq!(place.iter().flatten().copied().collect::<Vec<_>>(), (0..old.len()).collect::<Vec<_>>());
+            for (v, p) in x.iter().zip(&place) {
+                assert!(p.is_none_or(|p| *v == y[p]));
+            }
+            let added: Vec<f32> = x.iter().zip(&place).filter(|(v, p)| p.is_none() && **v != 0.0).map(|(v, _)| *v).collect();
+            assert_eq!(added, [0.4, 0.4, 1.0, 0.3 / FLIP_SECONDS]);
+        }
+    }
+
     #[test]
     fn player_order_does_not_matter() {
-        let layout = ObsLayout { max_team: 3 };
+        let layout = ObsLayout::new(3);
         let mut v = scene();
         v.cars.push(car(true, [900.0, 100.0, 17.0], 0.3));
         v.cars.push(car(false, [-900.0, 1100.0, 17.0], 0.7));
