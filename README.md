@@ -1,36 +1,29 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="GoofPPO: Rocket League bots, trained from zero on your own PC" width="100%">
+  <img src="assets/banner.png" alt="A blue car with a propeller cap and a lollipop, next to a brain drawn as a neural network" width="600">
+</p>
+
+<h1 align="center">GoofPPO</h1>
+
+<p align="center">
+  Out-of-the-box PPO trainer for Rocket League bots, written in Rust.<br>
+  Physics on your CPU, learning on your GPU. No Python, PyTorch or CUDA toolkit to install.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/100%25-Rust-ff9b3d?style=for-the-badge&logo=rust&logoColor=white&labelColor=1b1147" alt="100% Rust">
-  <img src="https://img.shields.io/badge/GPU-Vulkan-ff5d6c?style=for-the-badge&logo=vulkan&logoColor=white&labelColor=1b1147" alt="Runs on Vulkan">
-  <img src="https://img.shields.io/badge/Physics-RocketSim_v3-5b1f8a?style=for-the-badge&labelColor=1b1147" alt="RocketSim v3 physics">
-  <img src="https://img.shields.io/badge/Plays_in-RLBot_v5-4fe3ff?style=for-the-badge&labelColor=1b1147" alt="RLBot v5">
-  <img src="https://img.shields.io/badge/License-MIT_or_Apache_2.0-fff1a8?style=for-the-badge&labelColor=1b1147" alt="MIT or Apache 2.0">
+  <img src="https://img.shields.io/badge/Rust-1.95+-2668CD" alt="Rust 1.95 or newer">
+  <img src="https://img.shields.io/badge/GPU-Vulkan-D61E34" alt="Runs on Vulkan">
+  <img src="https://img.shields.io/badge/physics-RocketSim_v3-F7BA3E" alt="RocketSim v3 physics">
+  <img src="https://img.shields.io/badge/RLBot-v5-229E58" alt="RLBot v5">
+  <img src="https://img.shields.io/badge/license-MIT_/_Apache_2.0-2668CD" alt="MIT or Apache 2.0">
 </p>
 
 <p align="center">
-  <b>One program. One command. No Python, no PyTorch, no CUDA toolkit.</b><br>
   <a href="#-get-started">Get started</a> ·
   <a href="#-commands">Commands</a> ·
   <a href="#-where-to-change-things">Configs</a> ·
   <a href="#-speed">Speed</a> ·
   <a href="#-play-against-it">Play against it</a>
 </p>
-
-```mermaid
-flowchart LR
-    A["🚗 <b>Play</b><br>RocketSim v3<br>on every CPU core"] --> B["🧠 <b>Judge</b><br>critic + GAE"]
-    B --> C["⚡ <b>Learn</b><br>PPO with Muon<br>on the GPU"]
-    C --> A
-    C -.-> D["🏆 <b>League</b><br>old versions<br>+ Elo rating"]
-    D -.-> A
-    style A fill:#4fe3ff,stroke:#1b1147,color:#1b1147
-    style B fill:#fff1a8,stroke:#1b1147,color:#1b1147
-    style C fill:#ff9b3d,stroke:#1b1147,color:#1b1147
-    style D fill:#ff5d6c,stroke:#1b1147,color:#ffffff
-```
 
 | | In the box |
 |:-:|---|
@@ -49,7 +42,7 @@ and [Rust](https://rustup.rs) 1.95+. Developed on Windows 11; Linux is not teste
 **1. Build**
 
 ```
-git clone <this repository>
+git clone https://github.com/Animentors/GoofPPO.git
 cd GoofPPO
 cargo build --release
 ```
