@@ -25,7 +25,7 @@ The settings you are most likely to touch:
 | `ppo.play_ahead` | `true` | Play the next games while learning from the last ones. Much faster |
 | `ppo.learning_rate` | `3e-4` | |
 | `ppo.gamma` | `0.993` | How far ahead the bot looks: about 10 seconds |
-| `ppo.target_entropy` | 0.6, later 0.35 | How random the bot stays, 1 being fully random. Higher explores more |
+| `ppo.target_entropy` | `0.35` | How random the bot stays, 1 being fully random. Higher explores more |
 | `game.tick_skip` | `8` | Physics ticks per decision, 120 ticks per second |
 
 ### Schedules
@@ -77,12 +77,13 @@ the policy by about the same amount. Try 0.01.
 
 **Entropy target** (`ppo.target_entropy`, on). Steers the entropy bonus so that the bot stays this
 random, where 1 is fully random. `ppo.entropy` is then the bonus it starts from, and it moves at most
-10 times up or down from there. The default stays at 0.6 for 2 billion steps, then falls to 0.35 over
-the next 10 billion. `target_entropy = 0.0` turns it off and leaves the bonus to `ppo.entropy`:
+10 times up or down from there. The default is 0.35. A high target early on, such as 0.6, can keep a new
+bot from settling on anything. `target_entropy = 0.0` turns it off and leaves the bonus to `ppo.entropy`.
+It can also change over time:
 
 ```toml
 [ppo]
-target_entropy = { from = 0.6, to = 0.35, steps = 10e9, after = 2e9 }
+target_entropy = { from = 0.35, to = 0.3, steps = 5e9, after = 5e9 }
 ```
 
 **Action delay** (`game.action_delay`, off). New actions take effect a few ticks late, as in the real

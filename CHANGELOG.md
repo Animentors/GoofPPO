@@ -7,8 +7,8 @@ Newest first. Speeds are from a laptop with a Ryzen 7 7445HS and an RTX 4050, se
 
 **Added**
 - `ppo.target_entropy` holds the bot at a chosen amount of randomness by adjusting the entropy bonus as it
-  trains. It takes a number or a schedule. By default it stays at 0.6 for 2 billion steps, then falls to
-  0.35 over the next 10 billion. See [the options](docs/configuration.md).
+  trains. It takes a number or a schedule, and is 0.35 by default. See
+  [the options](docs/configuration.md).
 
 **Good to know**
 - It is on by default, also for runs you already have. Go back to a plain bonus with
