@@ -1,5 +1,6 @@
 <p align="center">
-  <img src="assets/banner.png" alt="A blue car with a propeller cap and a lollipop, next to a brain drawn as a neural network" width="600">
+  <a href="https://animentors.github.io/GoofPPO/"><img src="assets/banner.gif" alt="A car with a propeller cap and a lollipop, next to a neural-network brain, all drawn in moving text" width="100%"></a><br>
+  <sub>Click it and the car will chase your mouse.</sub>
 </p>
 
 <h1 align="center">GoofPPO</h1>
