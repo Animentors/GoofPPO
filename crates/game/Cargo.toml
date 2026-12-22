@@ -1,0 +1,20 @@
+[package]
+name = "goofppo-game"
+description = "Rocket League environments, observations, actions, rewards and start states for GoofPPO"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fastrand.workspace = true
+glam.workspace = true
+half.workspace = true
+rocketsim = { version = "0.4.3", default-features = false }
+serde.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+
+[lints]
+workspace = true

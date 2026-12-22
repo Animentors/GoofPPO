@@ -1,0 +1,9 @@
+/target
+/.cargo/local.toml
+/runs
+/exports
+
+# Made from your own copy of Rocket League. Never commit or share these.
+/collision_meshes
+catsim_data
+keys.txt

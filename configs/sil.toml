@@ -1,0 +1,8 @@
+# Self-play league plus self-imitation: good moves that led to goals are replayed.
+# Helps most when goals are rare.
+
+[run]
+name = "sil"
+
+[sil]
+enabled = true

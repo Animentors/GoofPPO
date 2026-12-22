@@ -1,0 +1,7 @@
+# Plain self-play: no league, no old versions, no Elo rating. The fastest and simplest setup.
+
+[run]
+name = "self_play"
+
+[league]
+enabled = false

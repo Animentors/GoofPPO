@@ -1,0 +1,9 @@
+# One network that plays 1v1, 2v2 and 3v3.
+
+[run]
+name = "all_modes"
+
+[modes]
+1v1 = 1.0
+2v2 = 1.0
+3v3 = 1.0

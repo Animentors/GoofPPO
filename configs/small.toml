@@ -1,0 +1,13 @@
+# For weak GPUs, or for trying out rewards quickly.
+
+[run]
+name = "small"
+
+[model]
+shared = [256, 256]
+policy = [256]
+critic = [256]
+
+[ppo]
+players = 1024
+minibatch = 8192

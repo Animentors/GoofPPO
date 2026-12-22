@@ -1,0 +1,111 @@
+# Every setting, with its default. The other files here only list what they change.
+#
+# Settings marked (S) take a number or a schedule:
+#   entropy = 0.01
+#   entropy = { from = 0.01, to = 0.001, steps = 1e9 }                # over the first 1B steps
+#   entropy = { from = 0.01, to = 0.001, steps = 1e9, after = 5e8 }   # starting at 500M
+#
+# One step is one decision by one learning player.
+
+[run]
+name = "default"             # saved in runs/<name>; starting it again continues the run
+seed = 1
+# gpu = 0                    # which discrete GPU, if there are several
+threads = 0                  # physics threads; 0 = one per logical core
+meshes = "collision_meshes"  # folder that contains `soccar` (see the README)
+save_every = 50e6            # steps between checkpoints
+keep = 10                    # newest checkpoints to keep, older ones are deleted; 0 = all
+max_steps = 0.0              # stop here; 0 = never
+
+[game]
+tick_skip = 8                # physics ticks per decision (120 ticks = 1 second)
+action_delay = 0             # ticks before a new action takes effect; must be below tick_skip
+no_touch_seconds = 30.0      # end the episode after this long without a touch
+max_seconds = 300.0          # end every episode after this long
+mask_actions = true          # hide actions that do nothing, like boosting with an empty tank
+
+[modes]                      # share of the players in each mode; one network learns them all
+1v1 = 1.0
+2v2 = 0.0
+3v3 = 0.0
+
+[starts]                     # how often episodes begin in each situation; relative weights
+kickoff = 0.4
+random = 0.3                 # everything anywhere, at any speed
+ground = 0.3                 # cars on the ground and a rolling ball
+shot = 0.0                   # one car chasing a ball that rolls toward the other goal
+aerial = 0.0                 # a high ball with one car below it
+dribble = 0.0                # the ball on one car's roof
+
+[rewards]                    # all (S) except zero_sum
+goal = 10.0
+concede = -10.0
+touch = 0.5
+hard_touch = 1.0             # change of the ball's speed by a touch, per 2300 uu/s
+air_touch = 0.0              # touch in the air, scaled by height
+ball_to_goal = 0.5           # ball moving toward the other goal, per second
+to_ball = 0.1                # moving toward the ball, per second
+face_ball = 0.02             # facing the ball, per second
+air = 0.02                   # being off the ground, per second
+boost_pickup = 0.3           # per 100 boost
+boost_held = 0.05            # having boost, per second
+bump = 0.0
+demo = 0.0
+demoed = 0.0                 # being demolished; use a negative number
+team_spirit = 0.3            # 0 = everyone keeps their own reward, 1 = teammates share equally
+zero_sum = true              # subtract the other team's average reward
+
+[model]
+shared = [512, 512, 512]     # layers used by both the policy and the critic
+policy = [512, 512]
+critic = [512, 512]
+shared_activation = "swiglu" # swiglu, leaky_relu, relu or silu
+policy_activation = "leaky_relu"
+critic_activation = "leaky_relu"
+norm = true                  # RMS-normalize every hidden layer
+
+[ppo]
+players = 2048               # players simulated at once
+horizon = 64                 # decisions per player between updates
+minibatch = 16384            # multiple of 256
+epochs = 2                   # passes over the data per update
+learning_rate = 3e-4         # (S)
+gamma = 0.993                # (S) discount per decision; 0.993 looks about 10 seconds ahead
+lambda = 0.95                # GAE
+clip = 0.2
+entropy = 0.01               # (S)
+value = 0.5                  # weight of the critic's loss
+target_kl = 0.0              # steer the learning rate toward this much KL per update; 0 = off
+
+[optimizer]
+kind = "muon"                # muon = Muon for hidden layers, AdamW for input and output layers
+                             # adamw = AdamW for everything
+beta1 = 0.9                  # AdamW
+beta2 = 0.999
+weight_decay = 0.0
+muon_momentum = 0.95
+muon_rounds = 5              # Newton-Schulz rounds
+muon_scale = 1.0             # Muon's learning rate, relative to ppo.learning_rate
+muon_weight_decay = 0.0
+max_grad_norm = 0.5
+
+[league]                     # games against older versions of the bot; also gives the Elo rating
+enabled = true
+share = 0.2                  # share of the players that face an old version
+pick = "pfsp"                # pfsp = more often those that beat it, uniform, or latest
+pfsp_power = 2.0             # higher = focus harder on the difficult ones
+opponents = 4                # old versions playing at once
+save_every = 25e6            # steps between versions
+keep = 40                    # versions to keep, thinned evenly over the run
+
+[sil]                        # self-imitation: replay the bot's own moves that led to goals
+enabled = false
+weight = 0.1                 # (S)
+value_weight = 0.05
+replay = 131072              # moves remembered
+share = 0.125                # replayed moves added per minibatch, as a share of it
+seconds = 5.0                # how long before the goal a move may be
+
+[ema]                        # a smoothed copy of the weights, saved beside the real ones
+enabled = false
+decay = 0.99                 # per update; 0.99 averages roughly the last 100 updates

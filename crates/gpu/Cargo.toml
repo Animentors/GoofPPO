@@ -1,0 +1,23 @@
+[package]
+name = "goofppo-gpu"
+description = "Handwritten GPU training step (PPO, SIL, Muon, AdamW) for GoofPPO"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+goofppo-model.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+serde.workspace = true
+cubecl = { version = "0.11", default-features = false, features = ["std", "stdlib", "vulkan"] }
+cubecl-environment = { version = "0.11", default-features = false }
+cubek-matmul = { version = "0.3", default-features = false, features = ["std", "tiled", "multi-level"] }
+cubek-std = { version = "0.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+fastrand.workspace = true
+
+[lints]
+workspace = true

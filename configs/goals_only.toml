@@ -1,0 +1,23 @@
+# Only goals count. The slowest way to get going and the hardest to exploit.
+# Easier starts put goals within reach of a bot that cannot play yet.
+
+[run]
+name = "goals_only"
+
+[starts]
+kickoff = 0.3
+random = 0.2
+ground = 0.2
+shot = 0.3
+
+[rewards]
+goal = 1.0
+concede = -1.0
+touch = 0.0
+hard_touch = 0.0
+ball_to_goal = 0.0
+to_ball = 0.0
+face_ball = 0.0
+air = 0.0
+boost_pickup = 0.0
+boost_held = 0.0

@@ -1,0 +1,17 @@
+[package]
+name = "goofppo-model"
+description = "Network layout, CPU inference and checkpoint files for GoofPPO"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+fastrand.workspace = true
+safetensors = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "goofppo-bot"
+description = "Plays an exported GoofPPO model in Rocket League through RLBot v5"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+goofppo-game.workspace = true
+goofppo-model.workspace = true
+anyhow.workspace = true
+# Repairs and lag-corrects RLBot's packets with catSim.
+catsim_correct = { git = "https://github.com/adventure-gpt/catsim-better-inputs", rev = "ea095db414fe5e97508bc7bac7ccb36baded06d1" }
+fastrand.workspace = true
+glam.workspace = true
+rlbot = "0.7.1"
+serde_json.workspace = true
+
+[lints]
+workspace = true

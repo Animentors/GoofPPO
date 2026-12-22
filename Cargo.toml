@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/model", "crates/gpu", "crates/game", "crates/app", "crates/bot"]
+default-members = ["crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+goofppo-game = { path = "crates/game" }
+goofppo-model = { path = "crates/model" }
+goofppo-gpu = { path = "crates/gpu" }
+anyhow = "1"
+fastrand = "2"
+glam = "0.34"
+half = { version = "2.7", features = ["bytemuck"] }
+bytemuck = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+
+[workspace.lints.clippy]
+# Plain index loops read better in number code.
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+
+[profile.release]
+debug = false
+
+# The physics is worth a slower build. It is the same few crates every time.
+[profile.release.package.rocketsim]
+codegen-units = 1
+
+# A few percent faster to run, but takes many minutes to build. For published binaries.
+[profile.dist]
+inherits = "release"
+lto = "thin"

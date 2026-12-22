@@ -1,0 +1,27 @@
+[package]
+name = "goofppo"
+description = "A fast, self-contained Rocket League bot trainer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+goofppo-game.workspace = true
+goofppo-model.workspace = true
+goofppo-gpu.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+crossbeam-channel = "0.5"
+ctrlc = "3"
+fastrand.workspace = true
+half.workspace = true
+ratatui = "0.30"
+rayon = "1"
+serde.workspace = true
+serde_json.workspace = true
+thread-priority = "3"
+toml.workspace = true
+
+[lints]
+workspace = true

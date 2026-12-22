@@ -1,0 +1,6 @@
+# Settings for one computer only, such as another target-dir, go in local.toml.
+include = [{ path = "local.toml", optional = true }]
+
+# AVX2, which every PC made since about 2015 has. The physics runs a good deal faster with it.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
