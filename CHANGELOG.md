@@ -3,6 +3,13 @@
 Newest first. Speeds are from a laptop with a Ryzen 7 7445HS and an RTX 4050, see
 [the README](README.md#-speed) for the settings.
 
+## 2026-12-22: Propeller hat
+
+**Added**
+- A propeller hat in ASCII spins in the corner of the dashboard while your bot trains. The window needs
+  at least 104 columns and 29 rows for it, and it gets bigger from 136 by 38.
+- The dashboard opens right away with a message, instead of staying black until the first update is done.
+
 ## 2026-12-22: The bot sees more
 
 **Added**

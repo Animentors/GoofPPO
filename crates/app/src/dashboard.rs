@@ -18,7 +18,7 @@ use ratatui::{
 
 use goofppo_game::Schedule;
 
-use crate::{config::Config, metrics::Row, trainer::Trainer};
+use crate::{config::Config, hat::{self, Hat, Spot}, metrics::Row, trainer::Trainer};
 
 const ACCENT: Color = Color::Cyan;
 const KEEP: usize = 2000;
@@ -45,6 +45,7 @@ pub struct Live {
     paused: bool,
     /// When the save key was last seen down.
     save_key: Option<Instant>,
+    hat: Hat,
 }
 
 /// 1234567 -> "1.23M"
@@ -76,7 +77,9 @@ impl Dashboard {
             return Ok(Self::Plain { last: std::time::Instant::now() - Duration::from_secs(60) });
         }
         let terminal = ratatui::try_init()?;
-        Ok(Self::Live(Box::new(Live { terminal, title, notes: notes.into(), history: Vec::new(), graph: 0, paused: false, save_key: None })))
+        let mut live = Live { terminal, title, notes: notes.into(), history: Vec::new(), graph: 0, paused: false, save_key: None, hat: Hat::put_on() };
+        live.wait()?;
+        Ok(Self::Live(Box::new(live)))
     }
 
     pub fn note(&mut self, text: String) {
@@ -145,6 +148,7 @@ impl Dashboard {
                 }
                 KeyCode::Char('p') | KeyCode::Char(' ') => {
                     l.paused = !l.paused;
+                    l.hat.pause(l.paused);
                     out.push(Command::Pause);
                 }
                 KeyCode::Right | KeyCode::Tab => l.graph += 1,
@@ -165,7 +169,9 @@ impl Dashboard {
     }
 
     pub fn close(self) {
-        if matches!(self, Self::Live(_)) {
+        if let Self::Live(l) = self {
+            // The hat must not draw on the normal screen.
+            drop(l);
             ratatui::restore();
         }
     }
@@ -175,17 +181,45 @@ fn panel(title: &str) -> Block<'_> {
     Block::bordered().border_type(BorderType::Rounded).border_style(Color::DarkGray).title(format!(" {title} ").fg(ACCENT).bold()).padding(Padding::horizontal(1))
 }
 
+/// The rows of the dashboard. The hat sits in the corner, as large as there is room for.
+fn rows(area: Rect) -> ([Rect; 5], Option<Spot>) {
+    let [head, top, middle, bottom, keys] =
+        Layout::vertical([Constraint::Length(3), Constraint::Length(12), Constraint::Min(6), Constraint::Length(5), Constraint::Length(1)]).areas(area);
+    let window = (area.width, area.height);
+    let size = hat::SIZES.iter().position(|(w, h)| (middle.height + bottom.height) as usize >= *h && window.0 as usize >= 4 * w);
+    let room = size.map_or(0, |s| hat::SIZES[s].0 as u16 + 1);
+    let beside = |r: Rect| Rect { width: r.width - room, ..r };
+    let (middle, bottom) = (beside(middle), beside(bottom));
+    let spot = size.map(|size| Spot { x: middle.right() + 1, y: bottom.bottom() - hat::SIZES[size].1 as u16, size, window });
+    ([head, top, middle, bottom, keys], spot)
+}
+
 impl Live {
+    /// Something to look at until the first update is done.
+    fn wait(&mut self) -> Result<()> {
+        let Self { terminal, title, notes, hat, .. } = self;
+        let mut spot = hat.screen();
+        terminal.draw(|f| {
+            let ([head, top, middle, ..], corner) = rows(f.area());
+            *spot = corner;
+            f.render_widget(Paragraph::new(Line::from("Getting ready. The first update takes longer, because it tunes itself for this GPU.").bold()).block(panel(title)), head);
+            let lines: Vec<Line> = notes.iter().map(|n| Line::from(n.as_str())).collect();
+            f.render_widget(Paragraph::new(lines).block(panel("Messages")), Rect { width: middle.width, ..top });
+        })?;
+        Ok(())
+    }
+
     fn draw(&mut self, trainer: &Trainer) -> Result<()> {
-        let Self { terminal, title, notes, history, graph, paused, .. } = self;
+        let Self { terminal, title, notes, history, graph, paused, hat, .. } = self;
         let mut names: Vec<&str> = history[history.len() - 1].1.iter().map(|(n, _)| *n).collect();
         // The header has the speed already, so begin with something else.
         let begin = names.iter().position(|n| *n == "game/goals_per_minute").unwrap_or(0);
         names.rotate_left(begin);
         *graph %= names.len();
+        let mut spot = hat.screen();
         terminal.draw(|f| {
-            let [head, top, middle, bottom, keys] =
-                Layout::vertical([Constraint::Length(3), Constraint::Length(12), Constraint::Min(6), Constraint::Length(5), Constraint::Length(1)]).areas(f.area());
+            let ([head, top, middle, bottom, keys], corner) = rows(f.area());
+            *spot = corner;
             header(f, head, trainer, title, &history[history.len() - 1].1, *paused);
             tables(f, top, &history[history.len() - 1].1, &trainer.cfg);
             let [a, b] = Layout::horizontal([Constraint::Percentage(50); 2]).areas(middle);

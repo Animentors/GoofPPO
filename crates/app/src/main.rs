@@ -3,6 +3,7 @@ mod collector;
 mod config;
 mod dashboard;
 mod export;
+mod hat;
 mod league;
 mod metrics;
 mod play;
