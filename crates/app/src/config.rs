@@ -242,13 +242,14 @@ impl Config {
         ensure!((0.0..1.0).contains(&self.league.share), "league.share must be at least 0 and below 1");
         ensure!(self.league.opponents >= 1 && self.league.keep >= 2, "league.opponents must be at least 1 and league.keep at least 2");
         ensure!((0.0..=1.0).contains(&self.sil.share) && self.sil.replay >= 1024, "sil.share must be 0 to 1 and sil.replay at least 1024");
+        ensure!([0, u64::MAX].iter().all(|s| (0.0..=1.0).contains(&self.rewards.repeat_loss.at(*s))), "rewards.repeat_loss must be 0 to 1");
         ensure!(self.game.tick_skip >= 1, "game.tick_skip must be at least 1");
         ensure!(!self.run.name.is_empty() && !self.run.name.contains(['/', '\\', ':', '.']), "run.name must be a plain folder name");
         self.spec().map(|_| ())
     }
 
     pub fn layout(&self) -> ObsLayout {
-        ObsLayout::new(self.modes.largest_team())
+        ObsLayout::new(self.modes.largest_team()).with_variety(!self.rewards.repeat_loss.is_off())
     }
     pub fn spec(&self) -> Result<NetSpec> {
         NetSpec::new(&self.model, self.layout().padded(), ACTIONS)

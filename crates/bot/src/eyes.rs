@@ -15,6 +15,27 @@ use rlbot::flat::{AirState, FieldInfo, GamePacket, PlayerInfo, Vector3};
 pub struct Eyes {
     corrector: Option<Corrector>,
     pads: Pads,
+    /// By player.
+    habits: Vec<Habit>,
+}
+
+/// What a packet does not say about a car, followed from one packet to the next.
+#[derive(Clone, Copy, Default)]
+struct Habit {
+    seen: f32,
+    handbrake: f32,
+    jump_seconds: f32,
+}
+
+impl Habit {
+    fn follow(&mut self, now: f32, handbrake: bool, jumping: bool) {
+        // Clamped, because the clock can jump between rounds.
+        let passed = (now - self.seen).clamp(0.0, 0.1);
+        self.seen = now;
+        // The handbrake comes on in 0.2 seconds and takes 0.5 to let go.
+        self.handbrake = (self.handbrake + passed * if handbrake { 5.0 } else { -2.0 }).clamp(0.0, 1.0);
+        self.jump_seconds = if jumping { self.jump_seconds + passed } else { 0.0 };
+    }
 }
 
 /// RLBot's pad timers differ between versions, so count the seconds here.
@@ -63,13 +84,17 @@ impl Eyes {
             locations: field.boost_pads.iter().map(|p| (p.location.x, p.location.y)).collect(),
             taken_at: vec![None; field.boost_pads.len()],
         };
-        Self { corrector, pads }
+        Self { corrector, pads, habits: Vec::new() }
     }
 
     pub fn see(&mut self, packet: &GamePacket) {
         let now = packet.match_info.seconds_elapsed;
         for (taken, pad) in self.pads.taken_at.iter_mut().zip(&packet.boost_pads) {
             *taken = if pad.is_active { None } else { taken.or(Some(now)) };
+        }
+        self.habits.resize(packet.players.len(), Habit::default());
+        for (habit, p) in self.habits.iter_mut().zip(&packet.players) {
+            habit.follow(now, p.last_input.handbrake, p.air_state == AirState::Jumping);
         }
         let Some(corrector) = &mut self.corrector else { return };
         let ball = packet.balls.first().map(|b| (v3(&b.physics.location), v3(&b.physics.velocity), v3(&b.physics.angular_velocity)));
@@ -107,7 +132,7 @@ impl Eyes {
                 let ball = &packet.balls.first()?.physics;
                 (view.ball_pos, view.ball_vel, view.ball_ang) =
                     (v3(&ball.location).into(), v3(&ball.velocity).into(), v3(&ball.angular_velocity).into());
-                view.cars = packet.players.iter().map(plain_car).collect();
+                view.cars = packet.players.iter().zip(&self.habits).map(|(p, h)| plain_car(p, h)).collect();
             }
         }
         Some(view)
@@ -181,17 +206,26 @@ fn corrected_car(c: &CarOut, p: &PlayerInfo) -> CarView {
         jumping: c.is_jumping,
         flipping: c.is_flipping,
         flip_seconds: if c.is_flipping { c.flip_time as f32 } else { 0.0 },
+        jumped: c.has_jumped,
+        double_jumped: c.has_double_jumped,
+        flipped: c.has_flipped,
+        air_seconds: c.air_time_since_jump as f32,
+        jump_seconds: if c.is_jumping { c.jump_time as f32 } else { 0.0 },
+        handbrake: c.handbrake_val as f32,
         demoed: c.is_demoed,
+        ..CarView::default()
     }
 }
 
-fn plain_car(p: &PlayerInfo) -> CarView {
+fn plain_car(p: &PlayerInfo, habit: &Habit) -> CarView {
     let r = &p.physics.rotation;
     let (forward, up) = axes(r.pitch, r.yaw, r.roll);
     let on_ground = p.air_state == AirState::OnGround;
     // The jump timer only runs after a jump; falling off a wall leaves the dodge available.
     let can_jump = on_ground || (!p.has_double_jumped && !p.has_dodged && (!p.has_jumped || p.dodge_timeout > 0.0));
     let flipping = p.air_state == AirState::Dodging;
+    let jumping = p.air_state == AirState::Jumping;
+    let since_jump = if p.has_jumped && !on_ground && !jumping { (FLIP_WINDOW - p.dodge_timeout.max(0.0)).max(0.0) } else { 0.0 };
     CarView {
         orange: p.team == 1,
         pos: v3(&p.physics.location).into(),
@@ -203,10 +237,17 @@ fn plain_car(p: &PlayerInfo) -> CarView {
         on_ground,
         can_jump,
         flip_left: flip_left(can_jump, p.has_jumped && !on_ground, FLIP_WINDOW - p.dodge_timeout),
-        jumping: p.air_state == AirState::Jumping,
+        jumping,
         flipping,
         flip_seconds: if flipping { p.dodge_elapsed.max(0.0) } else { 0.0 },
+        jumped: p.has_jumped,
+        double_jumped: p.has_double_jumped,
+        flipped: p.has_dodged,
+        air_seconds: since_jump,
+        jump_seconds: habit.jump_seconds,
+        handbrake: habit.handbrake,
         demoed: p.demolished_timeout > 0.0,
+        ..CarView::default()
     }
 }
 
@@ -227,6 +268,16 @@ mod tests {
         near(up, -Vec3A::X);
         // Rolling right tips the roof to the car's right, which is +Y when facing +X.
         near(axes(0.0, 0.0, FRAC_PI_2).1, Vec3A::Y);
+    }
+
+    #[test]
+    fn handbrake_and_jump_are_followed() {
+        let mut habit = Habit::default();
+        habit.follow(5.0, false, false);
+        (1..=12).for_each(|i| habit.follow(5.0 + i as f32 / 120.0, true, true));
+        assert!((habit.handbrake - 0.5).abs() < 1e-3 && (habit.jump_seconds - 0.1).abs() < 1e-3);
+        (13..=24).for_each(|i| habit.follow(5.0 + i as f32 / 120.0, false, false));
+        assert!((habit.handbrake - 0.3).abs() < 1e-3 && habit.jump_seconds == 0.0);
     }
 
     #[test]

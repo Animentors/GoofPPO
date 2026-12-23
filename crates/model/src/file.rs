@@ -67,14 +67,20 @@ pub fn load_weights(path: &Path) -> Result<(NetSpec, Weights)> {
     Ok((spec, weights))
 }
 
-/// [`load_weights`] for an observation that has grown: `before` is its earlier size, and where each of
-/// today's inputs was then. A network of that size is widened, and still plays the same.
-pub fn load_fitting(path: &Path, before: &(usize, Vec<Option<usize>>)) -> Result<(NetSpec, Weights)> {
+/// Where each of today's inputs was in the observation that `spec` was made for, if it was a smaller
+/// one. `before` lists the earlier sizes with these places.
+pub fn older_places<'a>(spec: &NetSpec, before: &'a [(usize, Vec<Option<usize>>)]) -> Option<&'a [Option<usize>]> {
+    before.iter().find(|(size, place)| spec.obs == *size && place.len() != *size).map(|(_, place)| place.as_slice())
+}
+
+/// [`load_weights`] for an observation that has grown. An older network is widened, and still plays the
+/// same.
+pub fn load_fitting(path: &Path, before: &[(usize, Vec<Option<usize>>)]) -> Result<(NetSpec, Weights)> {
     let (spec, weights) = load_weights(path)?;
-    if spec.obs == before.0 && before.1.len() != before.0 {
-        return Ok((spec.widened(&before.1), spec.widen(&weights, &before.1)));
-    }
-    Ok((spec, weights))
+    Ok(match older_places(&spec, before) {
+        Some(place) => (spec.widened(place), spec.widen(&weights, place)),
+        None => (spec, weights),
+    })
 }
 
 #[cfg(test)]

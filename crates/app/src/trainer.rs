@@ -1,6 +1,6 @@
 //! The training loop: play, learn, repeat. The next games can be played while learning.
 
-use std::{collections::VecDeque, path::Path, time::Instant};
+use std::{collections::VecDeque, io::Write, path::Path, time::Instant};
 
 use anyhow::{Result, ensure};
 use fastrand::Rng;
@@ -39,6 +39,8 @@ pub struct Trainer {
     last_version: u64,
     /// Steps and seconds of recent updates, for a steady speed reading.
     recent: VecDeque<(u64, f64)>,
+    /// Things worth telling that happened since the last look.
+    pub news: Vec<String>,
 }
 
 /// Where each second of an update went.
@@ -107,6 +109,7 @@ impl Trainer {
             last_version: state.league.versions.last().map_or(0, |v| v.step),
             log: if write { Some(MetricsLog::open(&run.0)?) } else { None },
             recent: VecDeque::new(),
+            news: Vec::new(),
             cfg,
             state,
             run,
@@ -151,7 +154,8 @@ impl Trainer {
     pub fn update(&mut self) -> Result<Row> {
         let begin = Instant::now();
         let step = self.state.step;
-        let weights = self.cfg.rewards.at(step);
+        let mut weights = self.cfg.rewards.at(step);
+        weights.average_worth = self.state.variety.average_worth(weights.repeat_loss);
         let rollout = match self.ahead.take() {
             Some(rollout) => rollout,
             None => {
@@ -193,6 +197,9 @@ impl Trainer {
         self.state.updates += 1;
         self.state.step += rollout.moves.len() as u64;
         self.steer(stats.kl);
+        if self.cfg.layout().variety {
+            self.count_kinds(&rollout)?;
+        }
         self.state.entropy.update(self.cfg.ppo.target_entropy.at(self.state.step), stats.entropy);
         if self.cfg.ema.enabled {
             self.learner.update_ema(1.0 - self.cfg.ema.decay);
@@ -222,6 +229,20 @@ impl Trainer {
                 self.state.league.goal(step, g.mode, g.ours);
             }
         }
+    }
+
+    /// Kinds of goals. The first of each is written down in `goal_book.txt`.
+    fn count_kinds(&mut self, rollout: &Rollout) -> Result<()> {
+        let step = self.state.step;
+        for kind in self.state.variety.add(&rollout.stats, step) {
+            let line = format!("New kind of goal at {} steps: {kind}", crate::dashboard::short(step as f64));
+            if self.log.is_some() {
+                let mut book = std::fs::OpenOptions::new().create(true).append(true).open(self.run.0.join("goal_book.txt"))?;
+                writeln!(book, "{line}")?;
+            }
+            self.news.push(line);
+        }
+        Ok(())
     }
 
     /// Nudge the learning rate toward the wanted policy change per update.
@@ -300,6 +321,9 @@ impl Trainer {
             ("learn/entropy_weight", extra.entropy_weight as f64),
             ("learn/return_scale", self.state.returns.get() as f64),
         ];
+        if self.cfg.layout().variety {
+            self.state.variety.report(&mut row);
+        }
         if self.cfg.sil.enabled {
             row.push(("sil/gain", stats.sil_gain as f64));
             row.push(("sil/new_moves", extra.added as f64));

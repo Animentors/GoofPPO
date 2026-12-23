@@ -54,6 +54,21 @@ skip. Rewards for an *event*, such as a touch, are paid once.
 With `zero_sum` on, each team also loses what the other team earns on average. `team_spirit` sets how
 much teammates share.
 
+**Never the same goal twice** (`repeat_loss`, off). Makes a goal worth less when it was scored like earlier
+ones. Every goal gets three stamps: how the ball was last touched, the way it took, and how the chance came
+about. With `repeat_loss = 0.9`, a goal whose stamps were all just used pays 10% of what a brand new one
+pays, and the average goal still pays `goal`. The bot sees which stamps its team has used. Every episode
+begins with a made-up list of them, so it has to keep all its ways to score. Let it learn to score first:
+
+```toml
+[rewards]
+repeat_loss = { from = 0.0, to = 0.9, steps = 3e8, after = 2e8 }
+```
+
+The dashboard then shows how varied the goals are, and `goal_book.txt` in the run's folder lists when each
+kind came up for the first time. Decide on it before you start a run: it changes what the bot sees. Bots
+trained with it cannot be exported for RLBot yet, because the in-game bot does not keep track of its goals.
+
 To add your own, see [Changing the game side](extending.md).
 
 ## Options in detail

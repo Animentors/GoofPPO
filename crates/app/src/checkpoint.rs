@@ -19,10 +19,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use goofppo_gpu::OptimState;
 use goofppo_game::ObsLayout;
-use goofppo_model::{NetSpec, Weights, load_fitting, load_tensors, load_weights, save_tensors, save_weights};
+use goofppo_model::{NetSpec, Weights, load_fitting, load_tensors, load_weights, older_places, save_tensors, save_weights};
 use serde::{Deserialize, Serialize};
 
-use crate::{config::Config, league::League, update::{EntropySteer, ReturnScale}};
+use crate::{config::Config, league::League, update::{EntropySteer, ReturnScale}, variety::Variety};
 
 /// Everything besides the weights that has to survive a restart.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,11 +37,14 @@ pub struct State {
     pub entropy: EntropySteer,
     pub returns: ReturnScale,
     pub league: League,
+    /// How goals are scored, for `rewards.repeat_loss`.
+    #[serde(default)]
+    pub variety: Variety,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { step: 0, updates: 0, seconds: 0.0, lr_scale: 1.0, entropy: EntropySteer::default(), returns: ReturnScale::default(), league: League::default() }
+        Self { step: 0, updates: 0, seconds: 0.0, lr_scale: 1.0, entropy: EntropySteer::default(), returns: ReturnScale::default(), league: League::default(), variety: Variety::default() }
     }
 }
 
@@ -135,7 +138,7 @@ impl RunDir {
     }
 }
 
-/// A checkpoint from before the observation had jump and dodge timers is fitted to `layout`.
+/// A checkpoint from when the observation was smaller is fitted to `layout`.
 pub fn load(dir: &Path, spec: &NetSpec, layout: ObsLayout) -> Result<Loaded> {
     let state = std::fs::read_to_string(dir.join("state.json")).with_context(|| format!("{} is not a checkpoint", dir.display()))?;
     let before = layout.before();
@@ -152,7 +155,10 @@ pub fn load(dir: &Path, spec: &NetSpec, layout: ObsLayout) -> Result<Loaded> {
     let (mut tensors, steps) = load_tensors(&dir.join("optimizer.safetensors"))?;
     let mut moments = |kind: &str| {
         let saved: Weights = spec.layers.iter().map(|l| tensors.remove(&format!("{kind}.{}", l.name)).unwrap_or_default()).collect();
-        if old == *spec { saved } else { old.widen(&saved, &before.1) }
+        match older_places(&old, &before) {
+            Some(place) => old.widen(&saved, place),
+            None => saved,
+        }
     };
     let optimizer = OptimState { steps: steps.parse()?, m: moments("m"), v: moments("v") };
     Ok(Loaded { state: serde_json::from_str(&state)?, weights, ema, optimizer })
@@ -192,15 +198,20 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A run from before the jump and dodge timers goes on, and plays the same at first.
+    /// A run from when the observation was smaller goes on, and plays the same at first.
     #[test]
     fn older_runs_continue() {
-        let root = std::env::temp_dir().join(format!("goofppo-older-{}", std::process::id()));
+        let sizes = Config::default().layout().before();
+        assert_eq!(sizes.iter().map(|s| s.0).collect::<Vec<_>>(), [112, 128]);
+        sizes.into_iter().for_each(older_run_continues);
+    }
+
+    fn older_run_continues((width, place): (usize, Vec<Option<usize>>)) {
+        let root = std::env::temp_dir().join(format!("goofppo-older-{width}-{}", std::process::id()));
         let run = RunDir(root.clone());
         let mut config = Config::default();
         (config.model.shared, config.model.policy, config.model.critic) = (vec![32, 32], vec![32], vec![32]);
         let (layout, spec) = (config.layout(), config.spec().unwrap());
-        let (width, place) = layout.before();
         let mut older = spec.clone();
         older.obs = width;
         older.layers.iter_mut().filter(|l| l.prev.is_none()).for_each(|l| l.inputs = width);

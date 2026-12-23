@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     GameView, TICKS_PER_SECOND,
     action::{self, Mask},
+    judge::{Card, Judge, PATHS, SETUPS, TOUCHES, Used},
     obs::ObsLayout,
     physics::{Batch, Controls, Team},
     reward::{self, CarEvents, Weights},
@@ -11,6 +12,8 @@ use crate::{
 };
 
 const GRAVITY: f32 = 650.0;
+/// Goals to make up a past from.
+const RECENT: usize = 64;
 
 /// The `[game]` section of the config file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +60,13 @@ pub struct GameStats {
     pub boost: f32,
     pub demos: f32,
     pub bumps: f32,
+    /// Sum of how unlike earlier ones the goals were. This and the rest are only counted when goals are judged.
+    pub fresh: f32,
+    /// Goals by touch and path, and by setup.
+    pub kinds: [[f32; PATHS.len()]; TOUCHES.len()],
+    pub setups: [f32; SETUPS.len()],
+    /// Goals the scoring team had no part in.
+    pub unclaimed: f32,
 }
 
 impl GameStats {
@@ -74,6 +84,10 @@ impl GameStats {
         self.boost += o.boost;
         self.demos += o.demos;
         self.bumps += o.bumps;
+        self.fresh += o.fresh;
+        self.kinds.iter_mut().flatten().zip(o.kinds.iter().flatten()).for_each(|(a, b)| *a += b);
+        self.setups.iter_mut().zip(o.setups).for_each(|(a, b)| *a += b);
+        self.unclaimed += o.unclaimed;
     }
 }
 
@@ -98,6 +112,8 @@ pub struct Env {
     held: Vec<Controls>,
     events: Vec<CarEvents>,
     rng: Rng,
+    /// Cards of goals scored here lately.
+    recent: Vec<Card>,
     pub ends: Vec<Option<End>>,
     pub stats: GameStats,
 }
@@ -117,9 +133,13 @@ impl Env {
             held: vec![Controls::default(); matches * cars],
             events: vec![CarEvents::default(); matches * cars],
             rng: Rng::with_seed(seed ^ 0x9E37_79B9_7F4A_7C15),
+            recent: Vec::new(),
             ends: vec![Some(End::Timeout); matches],
             stats: GameStats::default(),
         };
+        if layout.variety {
+            env.batch.judges = vec![Judge::default(); matches];
+        }
         env.reset_ended();
         Ok(env)
     }
@@ -149,10 +169,14 @@ impl Env {
             if self.ends[at].take().is_none() {
                 continue;
             }
+            if let Some(judge) = self.batch.judges.get_mut(at) {
+                // Every past comes up again and again, so the bot has to keep all its ways to score.
+                judge.used = std::array::from_fn(|_| Used::deal(&self.recent, &mut self.rng));
+            }
             start::reset(&self.starts, &mut self.batch, at, &self.teams, &mut self.rng);
             self.controls[at * n..][..n].fill(Controls::default());
             (m.ticks, m.ticks_since_touch) = (0, 0);
-            m.view.read(&self.batch, at, &self.teams);
+            m.view.read(&self.batch, at, &self.teams, false);
         }
     }
 
@@ -189,7 +213,7 @@ impl Env {
             let events = &mut self.events[at * n..][..n];
             let ball_before = m.view.ball_vel;
             let before: [(f32, bool); 8] = std::array::from_fn(|i| m.view.cars.get(i).map_or((0.0, false), |c| (c.boost, c.demoed)));
-            m.view.read(&self.batch, at, &self.teams);
+            m.view.read(&self.batch, at, &self.teams, true);
             events.fill(CarEvents::default());
             let mut touched = false;
             for (i, car) in cars.iter().enumerate() {
@@ -217,7 +241,25 @@ impl Env {
             m.ticks += self.cfg.tick_skip;
             m.ticks_since_touch = if touched { 0 } else { m.ticks_since_touch + self.cfg.tick_skip };
             let scored = self.batch.balls[at].scored;
-            reward::pay(weights, &m.view, &self.teams, events, scored, seconds, &mut rewards[at * n..][..n]);
+            let mut worth = 1.0;
+            if let (Some(team), Some(judge)) = (scored, self.batch.judges.get_mut(at)) {
+                let card = judge.card(team as usize);
+                let fresh = card.map_or(0.0, |c| judge.used[team as usize].freshness(c));
+                worth = 1.0 - weights.repeat_loss * (1.0 - fresh);
+                self.stats.fresh += fresh;
+                if let Some(card) = card {
+                    self.stats.kinds[card.touch as usize][card.path as usize] += 1.0;
+                    self.stats.setups[card.setup as usize] += 1.0;
+                    if self.recent.len() < RECENT {
+                        self.recent.push(card);
+                    } else {
+                        self.recent[self.rng.usize(..RECENT)] = card;
+                    }
+                } else {
+                    self.stats.unclaimed += 1.0;
+                }
+            }
+            reward::pay(weights, &m.view, &self.teams, events, scored.map(|team| (team, worth)), seconds, &mut rewards[at * n..][..n]);
             let limit = |ticks: u32, seconds: f32| ticks as f32 >= seconds * TICKS_PER_SECOND;
             self.ends[at] = match scored {
                 Some(team) => Some(End::Goal(team)),
@@ -254,14 +296,14 @@ impl GameStats {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use glam::{Mat3A, Vec3A};
 
     use super::*;
     use crate::{obs::PAD_XY, physics::{PlaceBall, PlaceCar}, reward::RewardConfig};
 
     /// These need the collision meshes; without them they pass without checking anything.
-    fn meshes() -> bool {
+    pub(crate) fn meshes() -> bool {
         static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ONCE.get_or_init(|| {
             let dir = std::env::var("GOOFPPO_MESHES").unwrap_or("../../collision_meshes".into());

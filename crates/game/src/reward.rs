@@ -18,6 +18,9 @@ pub struct RewardConfig {
     pub goal: Schedule,
     /// The other team scored. Paid as written, so use a negative number.
     pub concede: Schedule,
+    /// Share of the pay for a goal that is lost when it was scored in the same way as earlier ones. See
+    /// [`crate::judge`]. The average goal pays `goal` all the same, so attacking stays worth it.
+    pub repeat_loss: Schedule,
     /// Touching the ball.
     pub touch: Schedule,
     /// Changing the ball's speed with a touch, per 2300 uu/s.
@@ -51,6 +54,7 @@ impl Default for RewardConfig {
         Self {
             goal: 10.0.into(),
             concede: (-10.0).into(),
+            repeat_loss: 0.0.into(),
             touch: 0.5.into(),
             hard_touch: 1.0.into(),
             air_touch: 0.0.into(),
@@ -74,6 +78,9 @@ impl Default for RewardConfig {
 pub struct Weights {
     pub goal: f32,
     pub concede: f32,
+    pub repeat_loss: f32,
+    /// What the average goal keeps of its pay, to divide it out. 0 is read as 1.
+    pub average_worth: f32,
     pub touch: f32,
     pub hard_touch: f32,
     pub air_touch: f32,
@@ -95,6 +102,8 @@ impl RewardConfig {
         Weights {
             goal: self.goal.at(step),
             concede: self.concede.at(step),
+            repeat_loss: self.repeat_loss.at(step),
+            average_worth: 1.0,
             touch: self.touch.at(step),
             hard_touch: self.hard_touch.at(step),
             air_touch: self.air_touch.at(step),
@@ -125,8 +134,9 @@ pub struct CarEvents {
     pub was_demoed: bool,
 }
 
-/// Fill `out` with one reward per car. `scored` is the team that scored this step.
-pub fn pay(w: &Weights, view: &GameView, teams: &[Team], events: &[CarEvents], scored: Option<Team>, seconds: f32, out: &mut [f32]) {
+/// Fill `out` with one reward per car. `scored` is the team that scored this step and what its goal keeps
+/// of its pay.
+pub fn pay(w: &Weights, view: &GameView, teams: &[Team], events: &[CarEvents], scored: Option<(Team, f32)>, seconds: f32, out: &mut [f32]) {
     for (i, r) in out.iter_mut().enumerate() {
         let car = &view.cars[i];
         let e = &events[i];
@@ -169,7 +179,7 @@ pub fn pay(w: &Weights, view: &GameView, teams: &[Team], events: &[CarEvents], s
         }
         // Goals always belong to the whole team.
         *r += match scored {
-            Some(t) if t == *team => w.goal,
+            Some((t, worth)) if t == *team => w.goal * worth / if w.average_worth > 0.0 { w.average_worth } else { 1.0 },
             Some(_) => w.concede,
             None => 0.0,
         };

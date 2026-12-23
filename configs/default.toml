@@ -40,6 +40,7 @@ dribble = 0.0                # the ball on one car's roof
 [rewards]                    # all (S) except zero_sum
 goal = 10.0
 concede = -10.0
+repeat_loss = 0.0            # share of the pay a goal loses when it was scored like earlier ones; 0 = off
 touch = 0.5
 hard_touch = 1.0             # change of the ball's speed by a touch, per 2300 uu/s
 air_touch = 0.0              # touch in the air, scaled by height

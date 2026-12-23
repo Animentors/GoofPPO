@@ -7,7 +7,7 @@ use glam::{Mat3A, Vec3A};
 pub use rocketsim::{CarControls as Controls, Team};
 use rocketsim::{Arena, ArenaConfig, ArenaEvent, ArenaMemWeightMode, ArenaStepBuffers, BallState, CarBodyConfig, CarCore, GameMode, PhysState};
 
-use crate::view::flip_left;
+use crate::{TICKS_PER_SECOND, judge::Judge, view::flip_left};
 
 pub const PADS: usize = 34;
 
@@ -28,6 +28,12 @@ pub struct Car {
     pub jumping: bool,
     pub flipping: bool,
     pub flip_seconds: f32,
+    pub jumped: bool,
+    pub double_jumped: bool,
+    pub flipped: bool,
+    pub air_seconds: f32,
+    pub jump_seconds: f32,
+    pub handbrake: f32,
     pub demoed: bool,
     /// Touched the ball during the last step.
     pub touched: bool,
@@ -77,6 +83,8 @@ pub struct Batch {
     pub balls: Vec<Ball>,
     /// Seconds until each pad is back, in the order of [`crate::obs::PAD_XY`]. [`PADS`] per match.
     pub pads: Vec<f32>,
+    /// One per match that watches how goals come about, or none.
+    pub judges: Vec<Judge>,
 }
 
 impl Batch {
@@ -103,6 +111,7 @@ impl Batch {
             cars: vec![Car::default(); matches * cars_each],
             balls: vec![Ball::default(); matches],
             pads: vec![0.0; matches * PADS],
+            judges: Vec::new(),
         };
         (0..matches).for_each(|at| batch.read(at));
         Ok(batch)
@@ -135,6 +144,9 @@ impl Batch {
                             _ => {}
                         }
                     }
+                    if let Some(judge) = self.judges.get_mut(at) {
+                        judge.watch(arena);
+                    }
                     if arena.is_ball_scored() {
                         let blue = arena.get_ball_state().phys.pos.y > 0.0;
                         self.balls[at].scored = Some(if blue { Team::Blue } else { Team::Orange });
@@ -161,6 +173,9 @@ impl Batch {
             arena.set_ball_state(BallState { phys, ..BallState::default() });
         }
         self.balls[at].scored = None;
+        if let Some(judge) = self.judges.get_mut(at) {
+            judge.begin(self.cars_each, place.is_none());
+        }
         for car in &mut self.cars[at * self.cars_each..][..self.cars_each] {
             (car.touched, car.bumps, car.demos) = (false, [0; 8], [0; 8]);
         }
@@ -184,6 +199,12 @@ impl Batch {
                 jumping: s.is_jumping,
                 flipping: s.is_flipping,
                 flip_seconds: if s.is_flipping { s.flip_time } else { 0.0 },
+                jumped: s.has_jumped,
+                double_jumped: s.has_double_jumped,
+                flipped: s.has_flipped,
+                air_seconds: s.air_time_since_jump,
+                jump_seconds: if s.is_jumping { s.jump_ticks as f32 / TICKS_PER_SECOND } else { 0.0 },
+                handbrake: s.handbrake_val,
                 demoed: s.is_demoed,
                 ..*car
             };

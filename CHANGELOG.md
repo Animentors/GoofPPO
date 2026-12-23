@@ -3,6 +3,24 @@
 Newest first. Speeds are from a laptop with a Ryzen 7 7445HS and an RTX 4050, see
 [the README](README.md#-speed) for the settings.
 
+## 2026-12-22: The bot sees more
+
+**Added**
+- The bot now sees 267 numbers in 1v1 instead of 120. New are distances and speeds toward the ball and the
+  goals, what every car has used of its jump and flip, when it lands, its handbrake, who gets to each boost
+  pad first, what changed since the last decision, and more. See
+  [the full list](docs/extending.md#observations).
+- `rewards.repeat_loss` makes a goal worth less when it was scored like earlier ones, for a bot that keeps
+  finding new ways to score. It is off by default. See [the options](docs/configuration.md#rewards).
+
+**Good to know**
+- Runs you already have continue by themselves. The new inputs start at zero weight, so the bot plays the
+  same at first and learns to use them from there. Old opponents still work too.
+- Rebuild the in-game bot with `cargo build --release -p goofppo-bot` before you export again. Bots you
+  exported earlier keep working as they are.
+- Checkpoints saved from now on do not open in older versions of GoofPPO.
+- Bots trained with `repeat_loss` cannot be exported yet.
+
 ## 2026-12-22: Jump and flip timers
 
 **Added**

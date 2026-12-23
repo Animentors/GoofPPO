@@ -3,6 +3,7 @@
 
 pub mod action;
 pub mod env;
+pub mod judge;
 pub mod obs;
 pub mod physics;
 pub mod reward;

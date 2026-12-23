@@ -18,6 +18,8 @@ pub fn export(from: &Path, name: Option<String>, out: &Path, ema: bool, greedy: 
         "`{name}` cannot be a folder name; use letters, numbers, spaces, dots, dashes and underscores"
     );
     let layout = bot.config.layout();
+    // Without its own goals to look at, it would play as if every goal was its first.
+    ensure!(!layout.variety, "{} was trained with rewards.repeat_loss, and the in-game bot cannot keep track of its goals yet", bot.name);
     let (spec, weights): (NetSpec, _) = if ema {
         let path = from.join("ema.safetensors");
         ensure!(path.is_file(), "this checkpoint has no smoothed weights; turn on [ema] while training");

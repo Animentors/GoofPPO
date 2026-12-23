@@ -228,6 +228,7 @@ fn hidden(name: &str, cfg: &Config) -> bool {
         "speed/steps_per_second" => true,
         // `kl` and `value_explained` cover these.
         "learn/clipped" | "learn/value_error" | "learn/return_scale" => true,
+        _ if name.starts_with("goals/path") || name.starts_with("goals/setup") || matches!(name, "goals/given_away" | "goals/kinds_ever") => true,
         "learn/learning_rate" => cfg.ppo.target_kl <= 0.0 && matches!(cfg.ppo.learning_rate, Schedule::Fixed(_)),
         "learn/entropy_weight" => cfg.ppo.target_entropy == Schedule::Fixed(0.0) && matches!(cfg.ppo.entropy, Schedule::Fixed(_)),
         _ => false,
@@ -251,6 +252,7 @@ fn tables(f: &mut Frame, area: Rect, row: &Row, cfg: &Config) {
             "game" => "Game",
             "learn" => "Learning",
             "league" => "League",
+            "goals" => "Goals",
             "sil" => "Self-imitation",
             _ => "Speed",
         };

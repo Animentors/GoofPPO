@@ -6,7 +6,7 @@ use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use fastrand::Rng;
-use goofppo_game::{BOT_FILE, BotSettings, action};
+use goofppo_game::{BOT_FILE, BotSettings, GameView, action};
 use goofppo_model::{CpuNet, load_weights};
 use rlbot::{
     RLBotConnection,
@@ -25,6 +25,8 @@ struct Bot {
     rng: Rng,
     obs: Vec<f32>,
     held: action::Controls,
+    /// Frame and view of the last decision of this round.
+    before: Option<(u32, GameView)>,
     /// Frame at which the next decision is due.
     due: u32,
     last_frame: u32,
@@ -51,6 +53,7 @@ impl BotAgent for Bot {
             settings,
             rng: Rng::new(),
             held: action::Controls::default(),
+            before: None,
             due: 0,
             last_frame: 0,
             too_many_cars: false,
@@ -68,9 +71,18 @@ impl BotAgent for Bot {
         let playing = matches!(info.match_phase, MatchPhase::Kickoff | MatchPhase::Active);
         if !playing {
             self.held = action::Controls::default();
+            self.before = None;
             self.due = frame;
         } else if frame >= self.due || frame < self.last_frame {
-            if let Some(view) = self.eyes.view(packet) {
+            if let Some(mut view) = self.eyes.view(packet) {
+                // Changes are per decision. After a long gap they would say nothing.
+                let skip = self.settings.tick_skip;
+                if let Some((then, before)) = &self.before
+                    && (1..=3 * skip).contains(&frame.wrapping_sub(*then))
+                    && before.cars.len() == view.cars.len()
+                {
+                    view.compare(before, skip as f32 / (frame - then) as f32);
+                }
                 let team = view.cars.iter().filter(|c| c.orange).count().max(view.cars.iter().filter(|c| !c.orange).count());
                 if team > self.settings.layout.max_team && !self.too_many_cars {
                     self.too_many_cars = true;
@@ -82,6 +94,7 @@ impl BotAgent for Bot {
                 let rng = (!self.settings.greedy).then_some(&mut self.rng);
                 let pick = self.net.act(&self.obs, |a| action::is_allowed(&mask, a), rng);
                 self.held = action::controls(pick);
+                self.before = Some((frame, view));
             }
             // Keep the rhythm after a late packet, but never try to catch up.
             let next = self.due + self.settings.tick_skip;

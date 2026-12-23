@@ -8,6 +8,7 @@ mod metrics;
 mod play;
 mod trainer;
 mod update;
+mod variety;
 
 use std::{
     path::{Path, PathBuf},
@@ -205,6 +206,7 @@ fn train_loop(trainer: &mut Trainer, screen: &mut Dashboard, max_steps: f64) -> 
     while !STOP.load(Ordering::Relaxed) && (max_steps <= 0.0 || (trainer.state.step as f64) < max_steps) {
         if !paused {
             let row = trainer.update()?;
+            trainer.news.drain(..).for_each(|line| screen.note(line));
             screen.show(trainer, &row)?;
         }
         for key in screen.commands(trainer)? {
