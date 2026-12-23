@@ -402,6 +402,34 @@ pub(crate) mod tests {
         assert!(!batch.cars[4].touched && batch.balls[0].scored.is_none());
     }
 
+    /// A car on its roof that has used its flip may jump, and that puts it back on its wheels.
+    #[test]
+    fn a_car_gets_off_its_roof() {
+        if !meshes() {
+            return;
+        }
+        let mut env = Env::new(1, 1, &EnvConfig::default(), &only(0), ObsLayout::new(1), 3).unwrap();
+        let axes = |up: f32| Mat3A::from_cols(Vec3A::Y, -Vec3A::X * up, Vec3A::Z * up);
+        let far = PlaceCar { pos: Vec3A::new(3000.0, 4000.0, 17.01), vel: Vec3A::ZERO, axes: axes(1.0), boost: 0.0 };
+        let car = PlaceCar { pos: Vec3A::new(0.0, -2000.0, 300.0), vel: Vec3A::ZERO, axes: axes(-1.0), boost: 0.0 };
+        env.batch.reset(0, 5, Some((&[car, far], &PlaceBall { pos: Vec3A::Z * 93.15, vel: Vec3A::ZERO })));
+        let view = |env: &Env| {
+            let c = &env.batch.cars[0];
+            crate::CarView { pos: c.pos, up: c.up, on_ground: c.on_ground, can_jump: c.can_jump, ..Default::default() }
+        };
+        let jump = (0..action::ACTIONS).find(|a| action::controls(*a) == Controls { jump: true, ..Default::default() }).unwrap();
+        let (idle, press) = ([Controls::default(); 2], [action::controls(jump), Controls::default()]);
+        // Use the jump up in the air, then fall on the roof.
+        env.batch.step(&[(&press, 8), (&idle, 8)]);
+        assert!(!action::is_allowed(&action::mask(&view(&env), true), jump), "nothing left to jump with in the air");
+        env.batch.step(&[(&idle, 240)]);
+        let car = view(&env);
+        assert!(!car.can_jump && !car.on_ground && car.up.z < -0.9, "{car:?}");
+        assert!(action::is_allowed(&action::mask(&car, true), jump), "{car:?}");
+        env.batch.step(&[(&press, 8), (&idle, 240)]);
+        assert!(env.batch.cars[0].on_ground);
+    }
+
     #[test]
     fn a_goal_stops_the_match_and_a_reset_clears_it() {
         if !meshes() {

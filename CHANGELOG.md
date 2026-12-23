@@ -3,6 +3,13 @@
 Newest first. Speeds are from a laptop with a Ryzen 7 7445HS and an RTX 4050, see
 [the README](README.md#-speed) for the settings.
 
+## 2026-12-23: Getting off the roof
+
+**Fixed**
+- With `mask_actions` on, a car that had used its flip and landed on its roof was not allowed to jump, so
+  it could not flip itself back onto its wheels. Now it can. Runs you already have pick this up when you
+  continue them. Rebuild before you use exported bots in RLBot.
+
 ## 2026-12-22: Propeller hat
 
 **Added**

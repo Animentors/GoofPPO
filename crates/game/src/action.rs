@@ -70,20 +70,27 @@ pub fn controls(action: usize) -> Controls {
 }
 
 /// Actions worth choosing from. With `filter` on, boosting on an empty tank and jumping with
-/// no jump left are removed, because they duplicate other actions.
+/// no jump left are removed, because they duplicate other actions. On its roof a car can always jump
+/// to get back on its wheels.
 pub fn mask(car: &CarView, filter: bool) -> Mask {
     let mut mask = ALL;
     if filter {
+        let can_jump = car.can_jump || on_roof(car);
         for i in 0..MASK_WORDS {
             if car.boost < 0.5 {
                 mask[i] &= !USES_BOOST[i];
             }
-            if !car.can_jump {
+            if !can_jump {
                 mask[i] &= !USES_JUMP[i];
             }
         }
     }
     mask
+}
+
+/// Lying on its roof or close to it, where a jump flips the car over even after it has used its flip.
+pub fn on_roof(car: &CarView) -> bool {
+    !car.on_ground && car.up.z < -0.2 && car.pos.z < 50.0
 }
 
 pub fn is_allowed(mask: &Mask, action: usize) -> bool {
