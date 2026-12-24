@@ -3,6 +3,10 @@
 Newest first. Speeds are from a laptop with a Ryzen 7 7445HS and an RTX 4050, see
 [the README](README.md#-speed) for the settings.
 
+## 2026-12-24: Version 1.0
+
+The first numbered version. Everything below is in it, and nothing else has changed.
+
 ## 2026-12-24: Faster, and it tunes itself
 
 **Added**
