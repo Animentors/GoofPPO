@@ -3,6 +3,12 @@
 Newest first. Speeds are from a laptop with a Ryzen 7 7445HS and an RTX 4050, see
 [the README](README.md#-speed) for the settings.
 
+## 2026-12-24: RocketForge in the speed table
+
+**Changed**
+- The README now compares with RocketForge: 199,000 steps per second, with the same network, batch and game
+  settings. GoofPPO was measured again next to it and does 391,000.
+
 ## 2026-12-23: Getting off the roof
 
 **Fixed**

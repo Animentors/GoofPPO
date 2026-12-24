@@ -112,9 +112,10 @@ to_ball = { from = 0.1, to = 0.0, steps = 5e8 }     # fades out over 500M steps
 
 | | Steps per second | Physics ticks per second |
 |---|--:|--:|
-| **GoofPPO** | **405,000** | **1,620,000** |
+| **GoofPPO** | **391,000** | **1,560,000** |
 | [Bathysphere](https://github.com/NotFabii/Bathysphere) * | 259,000 | 1,030,000 |
 | [buta-ppo](https://github.com/ButaMasta/buta-ppo) | 232,000 | 930,000 |
+| [RocketForge](https://github.com/DevQuaxalotl/RocketForge) | 199,000 | 800,000 |
 | [GigaLearnCPP](https://github.com/ZealanL/GigaLearnCPP-Leak) | 61,000 | 250,000 |
 
 <sub>* With slightly different settings, where GoofPPO does 419,000. Bathysphere catches up with more cars.</sub>
@@ -134,14 +135,14 @@ to_ball = { from = 0.1, to = 0.0, steps = 5e8 }     # fades out over 500M steps
 
 **Settings**
 
-| | GoofPPO, buta-ppo, GigaLearnCPP | Against Bathysphere |
+| | GoofPPO, buta-ppo, RocketForge, GigaLearnCPP | Against Bathysphere |
 |---|---|---|
 | Network | shared 512 × 3, policy 512 × 2, critic 512 × 2, ReLU, about 1.7M parameters | the same |
 | Normalized layers | yes | no |
 | Batch | 2048 players × 64 decisions = 131,072 steps per update | 131,072 steps per update, so more cars means fewer decisions each |
 | Learning | 2 epochs, minibatches of 16,384, learning rate 3e-4, entropy 0.01 | 2 epochs, minibatches of 16,384, Adam, self-play |
 | Game | tick skip 8, 30% kickoffs and 70% random starts, episodes end after 10 s without a touch | tick skip 8, kickoffs only, episodes end after 150 s |
-| Physics | RocketSim v3 (GoofPPO), 0.3.3 (buta-ppo), 2.1.1 C++ (GigaLearnCPP) | RocketSim v3 (GoofPPO), its own on the GPU (Bathysphere) |
+| Physics | RocketSim v3 (GoofPPO, RocketForge), 0.3.3 (buta-ppo), 2.1.1 C++ (GigaLearnCPP) | RocketSim v3 (GoofPPO), its own on the GPU (Bathysphere) |
 
 - Every test ran twice. The numbers are the middle of 25 updates. GigaLearnCPP waits for games to finish, so its updates vary in
   size: its number is all steps divided by all time, scaled to 131,072 steps per update. The middle of its own
@@ -149,6 +150,8 @@ to_ball = { from = 0.1, to = 0.0, steps = 5e8 }     # fades out over 500M steps
 - GoofPPO plays the next games while it learns from the last ones (`ppo.play_ahead`), the others take turns.
   Bots trained for 40M steps with and without it were about equally good, two of each.
 - buta-ppo and GigaLearnCPP were measured when GoofPPO first came out, and not again since.
+- RocketForge ran in its `--lean` mode, without its training extras. With TF32 turned on it does 206,000. By default it uses
+  an attention network.
 - Bathysphere's own trainer was given the network and batch settings above. By default it uses others.
 - Observations and rewards are similar, not identical. GoofPPO uses AdamW without weight decay, which equals Adam.
 - Physics alone, without a network: 3.3 million ticks per second in 1v1.
