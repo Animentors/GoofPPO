@@ -26,9 +26,9 @@ use crate::{config::Config, update::ALIGN};
 /// Rows are handed to the GPU in blocks of this size, which keeps every offset aligned.
 const BLOCK: usize = 8;
 
-/// Groups of players that take turns on the GPU. More of them hide its delay better, but give it
-/// smaller pieces of work.
-const SHIFTS: usize = 4;
+/// Into how many groups the players can be split, the usual one first. They take turns on the GPU: more
+/// of them hide its delay better, but it is slower with small pieces of work.
+pub const SHIFTS: [usize; 3] = [2, 1, 4];
 
 /// Matches stepped together. Few, to spread the work evenly over the cores.
 const GROUP: usize = 4;
@@ -301,14 +301,14 @@ impl Shift {
 
     /// Play one decision per entry of `desk`, which holds a place for every learner's move. What
     /// they see goes into the sample store from row `first` on, in between that of the other shifts.
-    fn play(&mut self, actor: &Actor, jobs: &Sender<Job>, first: usize, desk: Vec<&mut [Move]>) -> Result<Ends> {
+    fn play(&mut self, actor: &Actor, jobs: &Sender<Job>, first: usize, every: usize, desk: Vec<&mut [Move]>) -> Result<Ends> {
         let mut out = Ends::default();
         let rows = self.learners.masks.len();
         let table = self.table.take().context("the table is set up before playing")?;
         let (report, reports) = unbounded();
         for (t, moves) in desk.into_iter().enumerate() {
             let others = (!self.others.masks.is_empty()).then(|| self.others.players());
-            let picks = actor.act(&table, first + SHIFTS * t * rows, self.learners.players(), others, self.seed.u32(..))?.wait()?;
+            let picks = actor.act(&table, first + every * t * rows, self.learners.players(), others, self.seed.u32(..))?.wait()?;
             for ((m, p), mask) in moves.iter_mut().zip(picks.chunks_exact(2)).zip(&self.learners.masks) {
                 (m.ints, m.logp) = ([p[0], mask[0], mask[1], mask[2]], f32::from_bits(p[1]));
             }
@@ -351,11 +351,25 @@ struct Ends {
 }
 
 impl Collector {
-    pub fn new(cfg: &Config) -> Result<Self> {
-        let shift = |i: u64| Shift::new(cfg, cfg.ppo.players / SHIFTS, cfg.run.seed.wrapping_mul(1_000_003).wrapping_add(i << 32));
-        let shifts = (0..SHIFTS as u64).map(shift).collect::<Result<Vec<_>>>()?;
+    /// `count` is one of [`SHIFTS`], and `threads` how many work on the physics.
+    pub fn new(cfg: &Config, count: usize, threads: usize) -> Result<Self> {
+        let shift = |i: u64| Shift::new(cfg, cfg.ppo.players / count, cfg.run.seed.wrapping_mul(1_000_003).wrapping_add(i << 32));
+        let shifts = (0..count as u64).map(shift).collect::<Result<Vec<_>>>()?;
         let players = shifts.iter().map(|s| s.learners.masks.len()).sum();
-        Ok(Self { shifts, layout: cfg.layout(), threads: rayon::current_num_threads(), players, horizon: cfg.ppo.horizon })
+        Ok(Self { shifts, layout: cfg.layout(), threads, players, horizon: cfg.ppo.horizon })
+    }
+
+    /// Rows of the sample store and seats at the table that are enough for every one of [`SHIFTS`].
+    pub fn most(&self, cfg: &Config) -> (usize, usize) {
+        let mut most = (self.rows(), self.seats());
+        for count in SHIFTS {
+            let rows = plan(cfg, cfg.ppo.players / count).iter().map(|(mode, versus, n)| n * (mode + 1) * if versus.is_some() { 1 } else { 2 }).sum::<usize>();
+            most = (most.0.max((count * rows * (self.horizon + 2)).next_multiple_of(ALIGN)), most.1.max(rows));
+        }
+        most
+    }
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads;
     }
 
     /// Rows the sample store needs: every move, one final look per player, and timeouts.
@@ -382,15 +396,15 @@ impl Collector {
     pub fn collect(&mut self, actor: &Actor, crowd: &WeightSet, weights: &RewardWeights, base: usize) -> Result<Rollout> {
         let begin = Instant::now();
         let (players, horizon, width) = (self.players, self.horizon, self.layout.padded());
-        let shift_rows = self.shift_rows();
+        let (shift_rows, count) = (self.shift_rows(), self.shifts.len());
         for shift in self.shifts.iter_mut().filter(|s| s.table.is_none()) {
             let others = shift.others.masks.len();
             shift.table = Some(actor.table(shift_rows, (others > 0).then_some((crowd, others)))?);
         }
         let blank = Move { ints: [0; 4], logp: 0.0, reward: 0.0, fate: Fate::Playing };
         let mut moves = vec![blank; players * horizon];
-        let mut desks: Vec<Vec<&mut [Move]>> = (0..SHIFTS).map(|_| Vec::new()).collect();
-        moves.chunks_exact_mut(shift_rows).enumerate().for_each(|(i, chunk)| desks[i % SHIFTS].push(chunk));
+        let mut desks: Vec<Vec<&mut [Move]>> = (0..count).map(|_| Vec::new()).collect();
+        moves.chunks_exact_mut(shift_rows).enumerate().for_each(|(i, chunk)| desks[i % count].push(chunk));
 
         let (jobs, todo) = unbounded();
         let ends: Vec<Ends> = std::thread::scope(|s| {
@@ -405,7 +419,7 @@ impl Collector {
                 .enumerate()
                 .map(|(h, (shift, desk))| {
                     let jobs = jobs.clone();
-                    s.spawn(move || shift.play(actor, &jobs, base + h * shift_rows, desk))
+                    s.spawn(move || shift.play(actor, &jobs, base + h * shift_rows, count, desk))
                 })
                 .collect();
             // The physics threads stop when the last shift lets go of the queue.
@@ -449,6 +463,22 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// There is room for the games however they are split.
+    #[test]
+    fn every_split_fits() {
+        let Ok(meshes) = std::env::var("GOOFPPO_MESHES") else { return };
+        goofppo_game::load_meshes(std::path::Path::new(&meshes)).unwrap();
+        let mut cfg = Config::default();
+        (cfg.modes.ones, cfg.modes.twos, cfg.modes.threes) = (0.5, 0.3, 0.2);
+        cfg.ppo.players = 1024;
+        let all: Vec<Collector> = SHIFTS.iter().map(|n| Collector::new(&cfg, *n, 4).unwrap()).collect();
+        let most = all[0].most(&cfg);
+        for c in &all {
+            assert!(c.rows() <= most.0 && c.seats() <= most.1, "{} {} {most:?}", c.rows(), c.seats());
+            assert!(c.players.abs_diff(1024) <= 128, "{}", c.players);
+        }
+    }
 
     #[test]
     fn plans_are_aligned_and_close_to_the_request() {

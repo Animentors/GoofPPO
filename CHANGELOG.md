@@ -3,6 +3,29 @@
 Newest first. Speeds are from a laptop with a Ryzen 7 7445HS and an RTX 4050, see
 [the README](README.md#-speed) for the settings.
 
+## 2026-12-24: Faster, and it tunes itself
+
+**Added**
+- GoofPPO finds the fastest way to use your CPU and GPU by itself, during the first minute of training. It
+  tries different numbers of player groups, slice sizes and physics threads, and keeps the best. There is
+  nothing to set.
+- The result is saved in `runs/tuning.json` and used until your computer or a setting that matters for the
+  speed changes. See [Tuning itself](docs/how-it-works.md#tuning-itself).
+- `goofppo bench --retune` looks again, for example after you change the power settings.
+- `goofppo bench` shows a line for every update, instead of nothing until the end.
+
+**Changed**
+- New matrix kernels for GPUs with cooperative matrices, up to a third faster for some sizes.
+- Learning no longer holds back once the next games have been played.
+- Together: 404,000 steps per second, up from 391,000.
+- Later starts are quicker, since the kernels are remembered too.
+- The dashboard and `bench` show the real name of your GPU.
+
+**Good to know**
+- What the bot learns stays the same, and runs you already have continue as they are.
+- The speeds by number of cars in the README are new too. They are lower than before because the bot has more
+  than twice as many inputs since they were last measured. Bathysphere is now ahead at 16,384 cars.
+
 ## 2026-12-24: RocketForge in the speed table
 
 **Changed**

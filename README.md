@@ -33,6 +33,7 @@
 | 💡 | **Muon + AdamW**, SwiGLU, LeakyReLU, RMS norm. Half precision where the GPU is good at it |
 | 🔁 | **Switches** for self-imitation (SIL), weight averaging (EMA), a KL target, an entropy target and schedules |
 | 👥 | **1v1, 2v2, 3v3**, or all three in one network |
+| ⚙️ | **Tunes itself** to your CPU and GPU in the first minute, and remembers it |
 | 💾 | **Stop whenever you like.** The same command continues where it left off |
 
 ## 🚀 Get started
@@ -73,7 +74,7 @@ chart, <kbd>q</kbd> saves and quits.
 | 🎛️ | `goofppo train -c FILE --set ppo.gamma=0.995` | Change any setting without editing a file |
 | 🥊 | `goofppo eval my_run` | Let a run's checkpoints play each other, and rate them |
 | 📦 | `goofppo export my_run --name "My Bot"` | Make a bot for RLBot |
-| ⏱️ | `goofppo bench` | Measure the speed of this PC |
+| ⏱️ | `goofppo bench` | Measure the speed of this PC. `--retune` finds the fastest way to use it again |
 | ✅ | `goofppo check -c FILE` | Check a config, and print every setting |
 | 📈 | `tensorboard --logdir runs` | Charts |
 
@@ -112,26 +113,26 @@ to_ball = { from = 0.1, to = 0.0, steps = 5e8 }     # fades out over 500M steps
 
 | | Steps per second | Physics ticks per second |
 |---|--:|--:|
-| **GoofPPO** | **391,000** | **1,560,000** |
+| **GoofPPO** | **404,000** | **1,620,000** |
 | [Bathysphere](https://github.com/NotFabii/Bathysphere) * | 259,000 | 1,030,000 |
 | [buta-ppo](https://github.com/ButaMasta/buta-ppo) | 232,000 | 930,000 |
 | [RocketForge](https://github.com/DevQuaxalotl/RocketForge) | 199,000 | 800,000 |
 | [GigaLearnCPP](https://github.com/ZealanL/GigaLearnCPP-Leak) | 61,000 | 250,000 |
 
-<sub>* With slightly different settings, where GoofPPO does 419,000. Bathysphere catches up with more cars.</sub>
+<sub>* With slightly different settings, where GoofPPO does 403,000. Bathysphere catches up with more cars, and is ahead at 16,384.</sub>
 
 <details>
 <summary><b>More results and settings</b></summary>
 
-**By number of cars**, in steps per second. Bathysphere runs its physics on the GPU, so it gains the most.
-16,384 is a tie.
+**By number of cars**, in steps per second. Bathysphere runs its physics on the GPU, so it gains the most,
+and at 16,384 it is the faster one.
 
 | | 2,048 | 4,096 | 8,192 | 16,384 |
 |---|--:|--:|--:|--:|
-| GoofPPO | 419,000 | 434,000 | 438,000 | 446,000 |
+| GoofPPO | 403,000 | 400,000 | 419,000 | 422,000 |
 | Bathysphere | 259,000 | 338,000 | 403,000 | 441,000 |
 
-**With Muon and 20% old opponents:** GoofPPO 344,000 and buta-ppo 207,000 steps per second.
+**With Muon and 20% old opponents:** GoofPPO 362,000 and buta-ppo 207,000 steps per second.
 
 **Settings**
 
@@ -144,11 +145,12 @@ to_ball = { from = 0.1, to = 0.0, steps = 5e8 }     # fades out over 500M steps
 | Game | tick skip 8, 30% kickoffs and 70% random starts, episodes end after 10 s without a touch | tick skip 8, kickoffs only, episodes end after 150 s |
 | Physics | RocketSim v3 (GoofPPO, RocketForge), 0.3.3 (buta-ppo), 2.1.1 C++ (GigaLearnCPP) | RocketSim v3 (GoofPPO), its own on the GPU (Bathysphere) |
 
-- Every test ran twice. The numbers are the middle of 25 updates. GigaLearnCPP waits for games to finish, so its updates vary in
+- Every test ran twice, and GoofPPO's by number of cars four times. The numbers are the middle of 25 updates. GigaLearnCPP waits for games to finish, so its updates vary in
   size: its number is all steps divided by all time, scaled to 131,072 steps per update. The middle of its own
   readout was 72,000. Half-precision inference did not make it faster here.
 - GoofPPO plays the next games while it learns from the last ones (`ppo.play_ahead`), the others take turns.
   Bots trained for 40M steps with and without it were about equally good, two of each.
+- GoofPPO's bot sees more than twice as many inputs as when the others were first measured, which costs it some speed.
 - buta-ppo and GigaLearnCPP were measured when GoofPPO first came out, and not again since.
 - RocketForge ran in its `--lean` mode, without its training extras. With TF32 turned on it does 206,000. By default it uses
   an attention network.

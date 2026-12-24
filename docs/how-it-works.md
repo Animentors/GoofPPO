@@ -2,8 +2,8 @@
 
 ## One update
 
-1. **Play.** The players are split in four shifts. While the GPU picks actions for one, the CPU
-   steps the physics of the others, so neither waits for long. This repeats `horizon` times. The GPU
+1. **Play.** The players are split in groups, usually two. While the GPU picks actions for one, the CPU
+   steps the physics of the other, so neither waits for long. This repeats `horizon` times. The GPU
    work of a decision is recorded once and replayed, which saves the CPU from describing it again
    every time, and the physics threads stay awake for the whole phase.
 2. **Judge.** The critic scores every position, and the CPU turns those scores into advantages (GAE). A
@@ -43,12 +43,26 @@ On GPUs with cooperative matrices (NVIDIA RTX, among others) the multiplies use 
 The weights and optimizer state stay in full precision, and gradients are scaled so small ones
 survive.
 
-A minibatch goes through the network in slices of up to 8192 rows, because less data at once fits
+A minibatch goes through the network in slices, usually of up to 8192 rows, because less data at once fits
 the GPU's cache better. The gradients of the slices are added up before the optimizer takes its one
 step, so what is learned stays the same.
 
-For every matrix shape, the first update times a few ways to multiply it and keeps the fastest.
-`goofppo bench` lists the picks.
+## Tuning itself
+
+What is fastest differs from one computer to the next, so GoofPPO finds out by itself. It starts with the
+matrix multiplies: for every shape, it times all the ways that work on your GPU and keeps the fastest.
+`goofppo bench` lists the picks. Then, during the first updates, it tries
+
+- one, two or four groups of players,
+- smaller and larger slices of a minibatch,
+- fewer physics threads, unless you set `run.threads`.
+
+These are normal updates, so the bot learns from all of them. None of it changes what the bot learns, only
+how the work is cut up.
+
+The result is saved in `runs/tuning.json` and used from then on, by every run. GoofPPO only looks again when
+the GPU, the CPU or a setting that matters for the speed changes, such as the size of the network or
+`ppo.players`. To make it look again yourself, run `goofppo bench --retune`, or delete the file.
 
 ## The network
 

@@ -4,11 +4,12 @@ use std::{collections::VecDeque, io::Write, path::Path, time::Instant};
 
 use anyhow::{Result, ensure};
 use fastrand::Rng;
-use goofppo_gpu::{Gpu, Learner, LossConfig, Sizes, TrainStats, WeightSet};
+use goofppo_gpu::{Gpu, Learner, LossConfig, SLICE, Sizes, TrainStats, WeightSet};
 
 use crate::{
     checkpoint::{self, RunDir, State},
-    collector::{Collector, Rollout},
+    collector::{Collector, Rollout, SHIFTS},
+    tune::{Setup, Step, Tuner, Tuning},
     config::Config,
     metrics::{MetricsLog, Row},
     update::{self, ALIGN, Replay},
@@ -33,6 +34,12 @@ pub struct Trainer {
     crowd: WeightSet,
     opponents: Vec<Option<u64>>,
     replay: Replay,
+    /// What is known about this computer, and the search for the best way to use it.
+    tuning: Tuning,
+    tuner: Option<Tuner>,
+    setup: Setup,
+    /// Change to this when the games of now are learned from.
+    switch: Option<Setup>,
     log: Option<MetricsLog>,
     rng: Rng,
     last_save: u64,
@@ -57,6 +64,8 @@ impl Trainer {
         let spec = cfg.spec()?;
         let run = RunDir::new(&cfg.run.name);
         let gpu = Gpu::open(cfg.run.gpu)?;
+        let tuning = Tuning::load(&Tuning::file(), gpu.name());
+        tuning.tell(&gpu);
         let precision = if gpu.is_half() { "half precision" } else { "full precision (this GPU has no usable tensor cores)" };
         say(format!("GPU: {}, {precision}", gpu.name()));
 
@@ -65,21 +74,29 @@ impl Trainer {
         let mut state = loaded.as_ref().map_or_else(State::default, |l| l.state.clone());
 
         say("Setting up the arenas...".into());
-        let collector = Collector::new(&cfg)?;
+        let known = tuning.setup(&cfg).filter(|s| SHIFTS.contains(&s.shifts) && s.slice > 0 && s.threads > 0);
+        let setup = known.unwrap_or(Setup { shifts: SHIFTS[0], slice: SLICE, threads: rayon::current_num_threads() });
+        let tuner = known.is_none().then(|| Tuner::new(setup, &SHIFTS, cfg.ppo.minibatch + sil_rows(&cfg), cfg.run.threads == 0));
+        if tuner.is_some() {
+            say("New computer or new settings: the first minute of training also finds out what is fastest here".into());
+        }
+        let collector = Collector::new(&cfg, setup.shifts, setup.threads)?;
         let ppo_rows = cfg.ppo.minibatch;
         ensure!(
             collector.players * collector.horizon >= ppo_rows,
             "ppo.players x ppo.horizon must fill at least one minibatch"
         );
         // One part of the sample store is learned from while the other fills up.
-        let store = collector.rows() * if cfg.ppo.play_ahead { 2 } else { 1 };
+        let (most_rows, seats) = collector.most(&cfg);
+        let store = most_rows * if cfg.ppo.play_ahead { 2 } else { 1 };
         let replay = Replay::new(store, &cfg.sil);
         let sizes = Sizes {
             samples: (store + if cfg.sil.enabled { cfg.sil.replay } else { 0 }).max(ppo_rows * 2),
             batch: ppo_rows + sil_rows(&cfg),
-            seats: collector.seats(),
+            seats,
         };
         let mut learner = Learner::new(gpu, &spec, &cfg.optimizer, sizes, &weights)?;
+        learner.slice = setup.slice;
         if let Some(l) = &loaded {
             learner.load_optimizer_state(&l.optimizer)?;
         }
@@ -116,6 +133,10 @@ impl Trainer {
             learner,
             collector,
             ahead: None,
+            tuning,
+            tuner,
+            setup,
+            switch: None,
             tuned: 0,
             crowd,
             opponents,
@@ -169,17 +190,25 @@ impl Trainer {
         // The kernels for a new size are timed first, which takes a quiet GPU.
         let batch = self.cfg.ppo.minibatch + extra_rows;
         let ready = std::mem::replace(&mut self.tuned, batch) == batch;
+        // Games that are played ahead would be split in the old way.
+        let ahead = self.cfg.ppo.play_ahead && ready && self.switch.is_none();
 
         let mark = Instant::now();
         let mut lesson = Lesson { cfg: &self.cfg, state: &mut self.state, learner: &mut self.learner, replay: &mut self.replay, rng: &mut self.rng };
-        let (stats, extra, learn) = if self.cfg.ppo.play_ahead && ready {
+        let (stats, extra, learn) = if ahead {
             lesson.learner.publish();
             let (gpu, actor) = (lesson.learner.gpu.clone(), lesson.learner.actor.clone());
             let base = if rollout.base == 0 { self.collector.rows() } else { 0 };
             let (collector, crowd, weights) = (&mut self.collector, &self.crowd, &weights);
             gpu.share(Some(self.cfg.ppo.horizon));
+            let playing = gpu.clone();
             let (learned, next) = std::thread::scope(|s| {
-                let next = s.spawn(move || collector.collect(&actor, crowd, weights, base));
+                let next = s.spawn(move || {
+                    let next = collector.collect(&actor, crowd, weights, base);
+                    // Nobody has to wait for the GPU any more.
+                    playing.share(None);
+                    next
+                });
                 let learned = lesson.learn(&rollout, extra_rows).map(|(stats, extra)| (stats, extra, mark.elapsed()));
                 (learned, next.join().expect("a play thread panicked"))
             });
@@ -215,11 +244,56 @@ impl Trainer {
         if self.recent.len() > 20 {
             self.recent.pop_front();
         }
+        self.tune(seconds)?;
         let row = self.report(&rollout, &stats, &extra, &time);
         if let Some(log) = &mut self.log {
             log.write(self.state.step, &row)?;
         }
         Ok(row)
+    }
+
+    /// Is it still finding out what is fastest?
+    pub fn is_tuning(&self) -> bool {
+        self.tuner.is_some() || self.switch.is_some()
+    }
+    pub fn setup(&self) -> Setup {
+        self.setup
+    }
+    /// Find out again, as on a new computer.
+    pub fn tune_again(&mut self) {
+        self.tuning.forget();
+        self.tuner = Some(Tuner::new(self.setup, &SHIFTS, self.cfg.ppo.minibatch + sil_rows(&self.cfg), self.cfg.run.threads == 0));
+    }
+
+    /// After every update: change how the work is cut up, and remember what was best. Nothing of this changes what the bot learns.
+    fn tune(&mut self, seconds: f64) -> Result<()> {
+        if self.ahead.is_none() && let Some(to) = self.switch.take() {
+            if to.shifts != self.setup.shifts {
+                self.collector = Collector::new(&self.cfg, to.shifts, to.threads)?;
+            }
+            self.collector.set_threads(to.threads);
+            self.learner.slice = to.slice;
+            self.setup = to;
+            self.tuned = 0;
+        }
+        let mut save = self.tuning.learn(&self.learner.gpu);
+        match self.tuner.as_mut().map_or(Step::Go, |t| t.after(seconds)) {
+            Step::Go => {}
+            Step::Switch(to) => self.switch = Some(to),
+            Step::Done(best, gain) => {
+                self.tuner = None;
+                self.switch = (best != self.setup).then_some(best);
+                self.tuning.keep(&self.cfg, best);
+                save = true;
+                let faster = if gain > 1.005 { format!(", {:.0}% faster than before", 100.0 * (gain - 1.0)) } else { String::new() };
+                self.news.push(format!("Tuned for this computer{faster}: {} groups of players, up to {} rows at once, {} CPU threads", best.shifts, best.slice, best.threads));
+            }
+        }
+        if save && let Err(e) = self.tuning.save(&Tuning::file()) {
+            // It only has to find out again next time.
+            self.news.push(format!("Could not save the tuning: {e:#}"));
+        }
+        Ok(())
     }
 
     /// Credit the old versions on the other side. They must not have changed since these games.

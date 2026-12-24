@@ -103,6 +103,8 @@ pub struct Gpu {
     pub plane: usize,
     name: String,
     picks: Mutex<HashMap<Key, (&'static str, Strategy)>>,
+    /// Winners of earlier runs on this computer.
+    known: Mutex<HashMap<String, String>>,
     pace: Mutex<Option<Pace>>,
 }
 
@@ -140,8 +142,8 @@ impl Gpu {
         let half = if tensor_cores && !full_precision { f16::elem_type_native() } else { f32::elem_type_native() };
         let hw = &props.hardware;
         let plane = hw.plane_size_max as usize;
-        let name = format!("{} ({}, SIMD {plane})", client.name(), if half == f32::elem_type_native() { "f32" } else { "f16 tensor cores" });
-        Ok(Self { client, half, plane, name, picks: Mutex::default(), pace: Mutex::default() })
+        let name = format!("{} ({}, SIMD {plane})", props.identity.name, if half == f32::elem_type_native() { "f32" } else { "f16 tensor cores" });
+        Ok(Self { client, half, plane, name, picks: Mutex::default(), known: Mutex::default(), pace: Mutex::default() })
     }
 
     pub fn name(&self) -> &str {
@@ -267,15 +269,19 @@ impl Gpu {
             return self.keep_pace(batch * m * n * k);
         }
         let run = |strategy: &Strategy| self.launch(strategy, batch, lhs, rhs, (m, n), out);
-        let mut works: Vec<_> = candidates(self.is_half())
-            .into_iter()
-            .chain(self.wide_candidates(batch, lhs, rhs, (m, n, k), out))
-            .filter(|(_, strategy)| run(strategy).is_ok() && self.sync().is_ok())
-            .map(|(name, strategy)| (Duration::MAX, name, strategy))
-            .collect();
+        let works_here = |strategy: &Strategy| run(strategy).is_ok() && self.sync().is_ok();
+        let mut all = self.wide_candidates(batch, lhs, rhs, (m, n, k), out);
+        all.extend(candidates(self.is_half()));
+        let known = self.known.lock().unwrap().get(&name_of(&key)).and_then(|name| all.iter().position(|c| c.0 == name));
+        if let Some((name, strategy)) = known.map(|i| all.swap_remove(i)).filter(|c| works_here(&c.1)) {
+            picks.insert(key, (name, strategy));
+            return Ok(());
+        }
+        let mut works: Vec<_> = all.into_iter().filter(|c| works_here(&c.1)).map(|(name, strategy)| (Duration::MAX, name, strategy)).collect();
+        let fastest = |works: &[(Duration, &'static str, Strategy)]| works.iter().map(|w| w.0).min().unwrap_or_default();
         // In turns, keeping the best time of each: the GPU may still be raising its clock, or be
         // busy with something else for a moment.
-        for _ in 0..5 {
+        for round in 0..12 {
             for (best, _, strategy) in &mut works {
                 self.sync()?;
                 let start = Instant::now();
@@ -285,9 +291,13 @@ impl Gpu {
                 self.sync()?;
                 *best = start.elapsed().min(*best);
             }
+            if round == 1 {
+                let limit = fastest(&works).mul_f64(1.5);
+                works.retain(|w| w.0 <= limit);
+            }
         }
         // Several often tie. Taking the first of those keeps runs alike.
-        let limit = works.iter().map(|w| w.0).min().unwrap_or_default().mul_f64(1.03);
+        let limit = fastest(&works).mul_f64(1.02);
         let (_, name, strategy) =
             works.into_iter().find(|w| w.0 <= limit).with_context(|| format!("no matrix multiply works for {m}x{k}x{n} on {}", self.name))?;
         picks.insert(key, (name, strategy));
@@ -295,8 +305,36 @@ impl Gpu {
         Ok(())
     }
 
+    /// Which kernel won for each shape so far, to give to [`Gpu::know`] next time.
+    pub fn winners(&self) -> Vec<(String, String)> {
+        let mut out: Vec<_> = self.picks.lock().unwrap().iter().map(|(key, (name, _))| (name_of(key), name.to_string())).collect();
+        out.sort();
+        out
+    }
+    /// Use these kernels without timing them again. One that does not work here is ignored.
+    pub fn know(&self, winners: impl IntoIterator<Item = (String, String)>) {
+        self.known.lock().unwrap().extend(winners);
+    }
+
+    /// Every way to do one matrix multiply, tried after another: name, result. For tests.
+    #[doc(hidden)]
+    pub fn every_way(&self, batch: usize, lhs: Mat, rhs: Mat, out: &Buf) -> Result<Vec<(&'static str, Vec<f32>)>> {
+        let (m, k) = if lhs.transposed { (lhs.cols, lhs.rows) } else { (lhs.rows, lhs.cols) };
+        let n = if rhs.transposed { rhs.rows } else { rhs.cols };
+        let mut all = self.wide_candidates(batch, lhs, rhs, (m, n, k), out);
+        all.extend(candidates(self.is_half()));
+        let mut done = Vec::new();
+        for (name, strategy) in all {
+            self.zero(out);
+            if self.launch(&strategy, batch, lhs, rhs, (m, n), out).is_ok() && self.sync().is_ok() {
+                done.push((name, self.read::<f32>(out).wait()?));
+            }
+        }
+        Ok(done)
+    }
+
     /// The library works on blocks of 32x32 results, chosen by rule of thumb. Larger ones read
-    /// each input less often, which often makes gradients and square matrices a quarter faster.
+    /// each input less often, which is up to a third faster.
     fn wide_candidates(&self, batch: usize, lhs: Mat, rhs: Mat, (m, n, k): (usize, usize, usize), out: &Buf) -> Vec<(&'static str, Strategy)> {
         use multi_level::Strategy as S;
         const TILE: u32 = 16;
@@ -311,12 +349,13 @@ impl Gpu {
         // Tiles per SIMD group, and SIMD groups per block, along the rows and columns.
         let blueprint = |tiles: (u32, u32), groups: (u32, u32)| {
             let (high, wide) = (TILE * tiles.0 * groups.0, TILE * tiles.1 * groups.1);
-            if !m.is_multiple_of(high as usize) || !n.is_multiple_of(wide as usize) {
+            // Blocks may stick out at the edges, as long as most of the work is inside.
+            if m < 2 * high as usize || n < 2 * wide as usize {
                 return None;
             }
             let scheme = TilingScheme::builder()
                 .with_tile_size(TileSize::new(TILE, TILE, TILE))
-                .with_partition_size(PartitionSize::new(tiles.0, tiles.1, 2))
+                .with_partition_size(PartitionSize::new(tiles.0, tiles.1, 1))
                 .with_stage_size(StageSize::new(groups.0, groups.1, 1))
                 .build()
                 .ok()?;
@@ -327,8 +366,12 @@ impl Gpu {
             Some(BlueprintStrategy::Forced(builder.build()))
         };
         [
-            blueprint((2, 2), (2, 2)).map(|b| ("hybrid 64x64", S::DoubleHybridCmma(b).into())),
-            blueprint((2, 4), (4, 1)).map(|b| ("hybrid 128x64", S::DoubleHybridCmma(b).into())),
+            blueprint((4, 2), (2, 2)).map(|b| ("128x64 a", S::DoubleHybridCmma(b).into())),
+            blueprint((2, 4), (4, 1)).map(|b| ("128x64 b", S::DoubleHybridCmma(b).into())),
+            blueprint((4, 2), (1, 4)).map(|b| ("64x128 a", S::DoubleHybridCmma(b).into())),
+            blueprint((2, 4), (2, 2)).map(|b| ("64x128 b", S::DoubleHybridCmma(b).into())),
+            blueprint((4, 2), (1, 2)).map(|b| ("64x64 a", S::DoubleHybridCmma(b).into())),
+            blueprint((2, 4), (2, 1)).map(|b| ("64x64 b", S::DoubleHybridCmma(b).into())),
         ]
         .into_iter()
         .flatten()
@@ -367,6 +410,10 @@ impl Gpu {
     }
 }
 
+fn name_of(key: &Key) -> String {
+    key.map(|n| n.to_string()).join(" ")
+}
+
 fn candidates(tensor_cores: bool) -> Vec<(&'static str, Strategy)> {
     use multi_level::Strategy as S;
     if tensor_cores {
@@ -375,7 +422,6 @@ fn candidates(tensor_cores: bool) -> Vec<(&'static str, Strategy)> {
             ("double cyclic", S::DoubleCyclicCmma(Default::default()).into()),
             ("double tilewise", S::DoubleTilewiseCmma(Default::default()).into()),
             ("simple cyclic", S::SimpleCyclicCmma(Default::default()).into()),
-            ("simple tilewise", S::SimpleTilewiseCmma(Default::default()).into()),
         ]
     } else {
         vec![("double unit", S::DoubleUnit(Default::default()).into()), ("simple unit", S::SimpleUnit(Default::default()).into()), ("automatic", Strategy::Auto)]

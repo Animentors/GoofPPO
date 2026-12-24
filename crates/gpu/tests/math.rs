@@ -453,3 +453,37 @@ fn moved_rows_keep_their_contents() {
     assert_eq!((v[3], v[10]), (v[200], v[201]));
     assert_ne!(v[3], v[10]);
 }
+
+/// Every kernel for matrix multiplies gives the right answer, also where its blocks stick out at the edges.
+#[test]
+fn every_multiply_is_right() {
+    let gpu = Gpu::open(None).unwrap();
+    if !gpu.is_half() {
+        return;
+    }
+    let mut rng = fastrand::Rng::with_seed(8);
+    let mut ways = std::collections::HashSet::new();
+    for (batch, m, k, n, lt, rt) in [(1, 384, 96, 416, false, false), (4, 416, 272, 208, true, false), (1, 320, 208, 416, false, true), (2, 272, 144, 272, true, false), (3, 208, 208, 208, false, true)] {
+        let mut some = |len: usize| -> Vec<f32> { (0..len).map(|_| half::f16::from_f32(rng.f32() * 2.0 - 1.0).to_f32()).collect() };
+        let (a, b) = (some(batch * m * k), some(batch * k * n));
+        let (left, right, out) = (gpu.halves(a.len()), gpu.halves(b.len()), gpu.floats(batch * m * n));
+        gpu.write_halves(&left, &a);
+        gpu.write_halves(&right, &b);
+        let at_a = |i: usize, r: usize, c: usize| f64::from(if lt { a[i * m * k + c * m + r] } else { a[i * m * k + r * k + c] });
+        let at_b = |i: usize, r: usize, c: usize| f64::from(if rt { b[i * k * n + c * k + r] } else { b[i * k * n + r * n + c] });
+        let mut want = vec![0.0; batch * m * n];
+        for (at, w) in want.iter_mut().enumerate() {
+            let (i, r, c) = (at / (m * n), at / n % m, at % n);
+            *w = (0..k).map(|x| at_a(i, r, x) * at_b(i, x, c)).sum::<f64>();
+        }
+        let left = if lt { goofppo_gpu::Mat::new(&left, k, m).t() } else { goofppo_gpu::Mat::new(&left, m, k) };
+        let right = if rt { goofppo_gpu::Mat::new(&right, n, k).t() } else { goofppo_gpu::Mat::new(&right, k, n) };
+        for (name, got) in gpu.every_way(batch, left, right, &out).unwrap() {
+            let off = got.iter().zip(&want).map(|(g, w)| (f64::from(*g) - w).abs()).fold(0.0, f64::max);
+            assert!(off < 0.05, "{name} is off by {off} for {batch}x[{m}x{k}x{n}]");
+            ways.insert(name);
+        }
+    }
+    println!("{ways:?}");
+    assert!(ways.len() >= 8, "{ways:?}");
+}

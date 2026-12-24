@@ -129,6 +129,9 @@ A *step* is one decision by one learning player. Old versions in the league are 
 - Physics results do not depend on the number of threads. GPU results can differ in the last digits
   between runs and drivers, so two runs with the same seed drift apart.
 
+- The first minute of training on a new computer, or with a new network size, is slower: GoofPPO is
+  finding out what is fastest there. It remembers that. See [Tuning itself](how-it-works.md#tuning-itself).
+
 ## Troubleshooting
 
 | Message | |

@@ -8,6 +8,7 @@ mod league;
 mod metrics;
 mod play;
 mod trainer;
+mod tune;
 mod update;
 mod variety;
 
@@ -92,13 +93,16 @@ enum Command {
         #[arg(long)]
         greedy: bool,
     },
-    /// Measure training speed on this computer. Saves nothing.
+    /// Measure training speed on this computer. Saves nothing but the tuning.
     Bench {
         #[command(flatten)]
         config: ConfigArgs,
         /// Updates to time, after a warm-up.
         #[arg(long, default_value_t = 10)]
         updates: usize,
+        /// Find out again what is fastest here, for example after changing the power settings.
+        #[arg(long)]
+        retune: bool,
     },
     /// Check a config file, and show every setting.
     Check {
@@ -141,7 +145,7 @@ fn run(cli: Cli) -> Result<()> {
             play::eval(&bots, team, goals, greedy)
         }
         Command::Export { bot, name, out, ema, greedy } => export::export(&find(&bot)?, name, &out, ema, greedy),
-        Command::Bench { config, updates } => bench(load(&config)?, updates),
+        Command::Bench { config, updates, retune } => bench(load(&config)?, updates, retune),
         Command::Check { config } => {
             let config = load(&config)?;
             print!("{}", toml::to_string_pretty(&config)?);
@@ -190,7 +194,6 @@ fn train(config: Config, from: Option<PathBuf>, plain: bool) -> Result<()> {
         notes.push(line);
     })?;
     notes.extend(trainer.describe());
-    println!("Tuning for this GPU. The first updates are slow.");
     let mut screen = Dashboard::new(plain, trainer.cfg.run.name.clone(), notes)?;
     let result = train_loop(&mut trainer, &mut screen, max_steps);
     screen.close();
@@ -226,21 +229,27 @@ fn train_loop(trainer: &mut Trainer, screen: &mut Dashboard, max_steps: f64) -> 
     Ok(())
 }
 
-fn bench(config: Config, updates: usize) -> Result<()> {
+fn bench(config: Config, updates: usize, retune: bool) -> Result<()> {
     load_meshes(&config.run.meshes)?;
     threads(&config)?;
     let mut trainer = Trainer::new(config, None, false, |line| println!("{line}"))?;
     trainer.describe().iter().for_each(|l| println!("{l}"));
-    println!("Warming up...");
-    for _ in 0..3 {
-        trainer.update()?;
+    if retune {
+        trainer.tune_again();
     }
+    println!("{}", if trainer.is_tuning() { "Finding out what is fastest here. This takes about a minute..." } else { "Warming up..." });
+    while trainer.is_tuning() {
+        live(&mut trainer)?;
+    }
+    for _ in 0..4 {
+        live(&mut trainer)?;
+    }
+    println!("Measuring...");
     let steps = trainer.state.step;
     let mut times: Vec<(&str, Vec<f64>)> = vec![("speed/total_ms", Vec::new())];
     for _ in 0..updates {
-        let start = Instant::now();
-        let row = trainer.update()?;
-        times[0].1.push(start.elapsed().as_secs_f64() * 1e3);
+        let (seconds, row) = live(&mut trainer)?;
+        times[0].1.push(seconds * 1e3);
         for (name, v) in row.into_iter().filter(|(n, _)| n.ends_with("_ms")) {
             match times.iter_mut().find(|(n, _)| *n == name) {
                 Some(t) => t.1.push(v),
@@ -267,6 +276,17 @@ fn bench(config: Config, updates: usize) -> Result<()> {
     println!("\nMatrix kernels picked for this GPU:");
     trainer.matmul_report().iter().for_each(|l| println!("  {l}"));
     Ok(())
+}
+
+/// One update of the speed test, and a line about it.
+fn live(trainer: &mut Trainer) -> Result<(f64, metrics::Row)> {
+    let (setup, before, start) = (trainer.setup(), trainer.state.step, Instant::now());
+    let row = trainer.update()?;
+    let seconds = start.elapsed().as_secs_f64();
+    let speed = short((trainer.state.step - before) as f64 / seconds);
+    println!("  update {:>3}  {speed:>7} steps/s   {} groups, {} rows, {} threads", trainer.state.updates, setup.shifts, setup.slice, setup.threads);
+    trainer.news.drain(..).for_each(|line| println!("{line}"));
+    Ok((seconds, row))
 }
 
 /// Game ticks simulated per second over all cores, summed over matches.

@@ -12,7 +12,7 @@ mod net;
 mod optim;
 
 pub use actor::{Actor, Players, Table};
-pub use gpu::{Gpu, Pending};
-pub use learner::{Learner, LossConfig, Sizes, TrainStats};
+pub use gpu::{Gpu, Mat, Pending};
+pub use learner::{Learner, LossConfig, SLICE, Sizes, TrainStats};
 pub use net::WeightSet;
 pub use optim::{OptimConfig, OptimKind, OptimState, Optimizer};

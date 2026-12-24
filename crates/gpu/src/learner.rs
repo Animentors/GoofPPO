@@ -17,11 +17,11 @@ const GRAD_SCALE: f32 = 16.0;
 
 /// Most rows to push through the network at once while learning. What a layer reads and writes
 /// then mostly fits in the cache of the GPU, which is much faster than its main memory.
-const SLICE: usize = 8192;
+pub const SLICE: usize = 8192;
 
-/// How many equal slices to work through a minibatch in.
-fn slices(rows: usize) -> usize {
-    let least = rows.div_ceil(SLICE);
+/// How many equal slices of at most `slice` rows to work through a minibatch in.
+fn slices(rows: usize, slice: usize) -> usize {
+    let least = rows.div_ceil(slice);
     (least..least * 2).find(|n| rows.is_multiple_of(n * 64)).unwrap_or(1)
 }
 
@@ -69,6 +69,8 @@ pub struct Learner {
     live: WeightSet,
     grads: Vec<Buf>,
     sizes: Sizes,
+    /// Most rows at once. It changes the speed and nothing else.
+    pub slice: usize,
     obs: Buf,
     ints: Buf,
     floats: Buf,
@@ -98,6 +100,7 @@ impl Learner {
             ema: None,
             optim,
             sizes,
+            slice: SLICE,
             gpu,
         })
     }
@@ -123,7 +126,7 @@ impl Learner {
         let gpu = &self.gpu;
         let spec = &self.net.spec;
         gpu.write(&self.ints.slice(base * 4, ints.len() * 4), bytemuck::cast_slice::<_, u32>(ints));
-        let n = SLICE.min(self.sizes.batch).min(self.sizes.samples);
+        let n = self.slice.min(self.sizes.batch).min(self.sizes.samples);
         let (values, logps) = (gpu.floats(self.sizes.samples), gpu.floats(self.sizes.samples));
         for start in (0..rows).step_by(n) {
             let first = (base + start).min(self.sizes.samples - n);
@@ -161,7 +164,7 @@ impl Learner {
     fn minibatch(&mut self, index: &Buf, loss: &LossConfig, average: f32, slot: u32, stats: &Buf) -> Result<()> {
         // Slices only change how much is in memory at once. Their gradients add up to those of
         // the whole minibatch, and there is one optimizer step for all of them.
-        let rows = index.len / slices(index.len);
+        let rows = index.len / slices(index.len, self.slice);
         for start in (0..index.len).step_by(rows) {
             self.add_gradients(&index.slice(start, rows), loss, start)?;
         }
